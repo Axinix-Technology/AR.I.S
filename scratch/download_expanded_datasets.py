@@ -69,7 +69,7 @@ def download_mbpp():
         if not dest.exists():
             print(f"[2/10] Downloading MBPP {split} (google-research-datasets/mbpp)...")
             src = hf_hub_download(repo_id="google-research-datasets/mbpp", filename=f"full/{split}-00000-of-00001.parquet", repo_type="dataset", token=HF_TOKEN)
-            shutil.copyfile(src, dest)t 
+            shutil.copyfile(src, dest)
             print(f"       MBPP {split} saved: {dest.stat().st_size / 1024:.2f} KB")
         else:
             print(f"[2/10] MBPP {split} already present.")
