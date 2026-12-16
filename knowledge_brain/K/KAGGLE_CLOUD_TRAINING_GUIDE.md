@@ -23,9 +23,23 @@ Kaggle provides **30 hours per week of free Dual Nvidia T4 or P100 GPUs**, 30 GB
 !pip install -r requirements.txt
 ```
 
-### Cell 2: Download Foundation Datasets (15 Seconds)
+### Cell 2: (Optional) Set `HF_TOKEN` & Download Founmmidation Datasets
+> [!WARNING]
+> **Do NOT** upload your local `.env` file (`SECRET_KEY`, `MYSQL_PASSWORD`, etc.) to Kaggle or commit it to Git. On Kaggle, only `HF_TOKEN` is useful (for higher Hugging Face download rate limits), and it should be stored in **Add-ons → Secrets** as `HF_TOKEN`.
+
+```python
+# In Kaggle, load HF_TOKEN from Kaggle Secrets if configured:
+import os
+try:
+    from kaggle_secrets import UserSecretsClient
+    os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+except Exception:
+    pass
+```
+
 ```bash
 # Sourced from Hugging Face directly onto Kaggle's high-speed cloud connection
+# (Includes automatic fallback to the HF Dataset Server Parquet API if any resolve/main shard returns 404)
 !python scratch/download_expanded_datasets.py
 ```
 

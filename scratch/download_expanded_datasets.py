@@ -33,6 +33,7 @@ if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
 
 from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import RemoteEntryNotFoundError
 
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,7 +69,7 @@ def download_mbpp():
         if not dest.exists():
             print(f"[2/10] Downloading MBPP {split} (google-research-datasets/mbpp)...")
             src = hf_hub_download(repo_id="google-research-datasets/mbpp", filename=f"full/{split}-00000-of-00001.parquet", repo_type="dataset", token=HF_TOKEN)
-            shutil.copyfile(src, dest)
+            shutil.copyfile(src, dest)t 
             print(f"       MBPP {split} saved: {dest.stat().st_size / 1024:.2f} KB")
         else:
             print(f"[2/10] MBPP {split} already present.")
@@ -87,6 +88,30 @@ def download_vision():
         print(f"[3/10] Vision detail_23k already present: {dest.stat().st_size / (1024*1024):.2f} MB")
 
 
+def _url_download_with_retry(url: str, dest: Path, max_retries: int = 3) -> None:
+    """Downloads a file from a direct URL with retry/backoff, atomic write, and non-empty verification."""
+    import time
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if HF_TOKEN and "huggingface.co" in url:
+        headers["Authorization"] = f"Bearer {HF_TOKEN}"
+    for attempt in range(1, max_retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            tmp_dest = dest.with_name(f"{dest.name}.tmp")
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_dest, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if tmp_dest.stat().st_size == 0:
+                raise RuntimeError(f"Downloaded empty file from {url}")
+            os.replace(tmp_dest, dest)
+            return
+        except Exception as exc:
+            if attempt == max_retries:
+                raise RuntimeError(f"Failed to download {url} after {max_retries} attempts: {exc}") from exc
+            wait_sec = 2 ** attempt
+            print(f"       [Retry {attempt}/{max_retries}] {url} failed ({exc}); retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+
+
 def _hf_download_with_retry(repo_id: str, filename: str, dest: Path, max_retries: int = 3) -> None:
     """Downloads a file from HuggingFace Hub with retry/backoff and non-empty verification."""
     import time
@@ -99,6 +124,8 @@ def _hf_download_with_retry(repo_id: str, filename: str, dest: Path, max_retries
                 raise RuntimeError(f"Downloaded empty file for {filename}")
             os.replace(tmp_dest, dest)
             return
+        except RemoteEntryNotFoundError:
+            raise
         except Exception as exc:
             if attempt == max_retries:
                 raise RuntimeError(f"Failed to download {repo_id}/{filename} after {max_retries} attempts: {exc}") from exc
@@ -111,20 +138,28 @@ def download_ultrachat():
     uc_dir = DATA_DIR / "ultrachat_200k" / "data"
     uc_dir.mkdir(parents=True, exist_ok=True)
     shards = [
-        "train_gen-00000-of-00003-a6c9fb894be3e50b.parquet",
-        "train_gen-00001-of-00003-d6a0402e417f35ca.parquet",
-        "train_gen-00002-of-00003-c0db75b92a2f48fd.parquet",
-        "train_sft-00000-of-00003-a3ecf92756993583.parquet",
-        "train_sft-00001-of-00003-0a1804bcb6ae92c6.parquet",
-        "train_sft-00002-of-00003-ee46ed25cfae92c6.parquet",
-        "test_gen-00000-of-00001-3d4cd8309148a71f.parquet",
-        "test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet",
+        ("train_gen-00000-of-00003-a6c9fb894be3e50b.parquet", "train_gen", 0),
+        ("train_gen-00001-of-00003-d6a0402e417f35ca.parquet", "train_gen", 1),
+        ("train_gen-00002-of-00003-c0db75b92a2f48fd.parquet", "train_gen", 2),
+        ("train_sft-00000-of-00003-a3ecf92756993583.parquet", "train_sft", 0),
+        ("train_sft-00001-of-00003-0a1804bcb6ae92c6.parquet", "train_sft", 1),
+        ("train_sft-00002-of-00003-ee46ed25cfae92c6.parquet", "train_sft", 2),
+        ("test_gen-00000-of-00001-3d4cd8309148a71f.parquet", "test_gen", 0),
+        ("test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet", "test_sft", 0),
     ]
-    for shard in shards:
+    for shard, split, idx in shards:
         dest = uc_dir / shard
         if not dest.exists():
             print(f"[4/10] Downloading UltraChat shard {shard}...")
-            _hf_download_with_retry("HuggingFaceH4/ultrachat_200k", f"data/{shard}", dest)
+            try:
+                _hf_download_with_retry("HuggingFaceH4/ultrachat_200k", f"data/{shard}", dest)
+            except RemoteEntryNotFoundError:
+                fallback_url = (
+                    f"https://huggingface.co/api/datasets/HuggingFaceH4/ultrachat_200k"
+                    f"/parquet/default/{split}/{idx}.parquet"
+                )
+                print(f"       [Fallback] HF Hub resolve 404 for {shard}; fetching from Dataset Server Parquet API...")
+                _url_download_with_retry(fallback_url, dest)
             print(f"       UltraChat saved: {dest.stat().st_size / (1024*1024):.2f} MB")
         else:
             print(f"[4/10] UltraChat shard already present: {shard} ({dest.stat().st_size / (1024*1024):.2f} MB)")
