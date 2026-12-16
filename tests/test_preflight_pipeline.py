@@ -34,6 +34,7 @@ from aris.data.pipeline_v2 import (
 )
 from aris.core.deliberation import AutonomousDeliberationEngine
 from aris.data.synthetic_stream import SyntheticStreamGenerator
+from aris.evaluation.eval_harness_v2 import ArisEvalHarnessV2
 from aris.memory.graph_store import ArisGraphStore
 from aris.memory.retriever import HybridGraphRetriever
 from aris.models.aris_lm import ArisLM
@@ -286,6 +287,22 @@ def test_pretrain_mode_and_graph_rag_wiring():
     print("[PASS] pretrain_mode unmasked loss, contextual encode_hidden, Graph RAG relation wiring & 2-turn deliberate()")
 
 
+def test_eval_harness_v2_upgrades():
+    tok = ArisTokenizer.load(BASE_DIR / "models" / "aris_bpe_tokenizer_v3.json")
+    cfg = ArisConfig.from_rung("pico", vocab_size=tok.vocab_size)
+    model = ArisLM(cfg)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        harness = ArisEvalHarnessV2(model=model, tokenizer=tok, device=torch.device("cpu"), data_dir=Path(tmp))
+        pairs = [("What is 2 + 2?", "4"), ("Explain gravity briefly.", "Objects with mass attract each other.")]
+        nll_sft, bpb_sft = harness.compute_held_out_nll(pairs, full_sequence_loss=False)
+        nll_pre, bpb_pre = harness.compute_held_out_nll(pairs, full_sequence_loss=True)
+        assert nll_sft > 0.0 and bpb_sft > 0.0
+        assert nll_pre > 0.0 and bpb_pre > 0.0
+        ind = harness.eval_disjoint_induction(num_samples=4)
+        assert ind["samples"] == 4 and "distractor_confusion_rate" in ind
+    print("[PASS] eval_harness_v2 token-weighted pretrain/SFT NLL, data_dir & disjoint induction")
+
+
 if __name__ == "__main__":
     test_compile_all_modified()
     test_param_counts_and_weight_decay()
@@ -293,4 +310,5 @@ if __name__ == "__main__":
     test_atomic_save_and_strict_manifest()
     test_13gram_readonly_cache_and_o1_resume()
     test_pretrain_mode_and_graph_rag_wiring()
+    test_eval_harness_v2_upgrades()
     print("\nALL PRE-FLIGHT VERIFICATION TESTS PASSED!")

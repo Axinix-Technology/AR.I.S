@@ -107,6 +107,7 @@ class _AsyncStepPrefetcher:
         save_every: int,
         pin_memory: bool = False,
         queue_size: int = 3,
+        async_prefetch: Optional[bool] = None,
     ):
         self.pipeline = pipeline
         self.start_step = start_step
@@ -117,10 +118,52 @@ class _AsyncStepPrefetcher:
         self.max_seq_len = max_seq_len
         self.save_every = save_every
         self.pin_memory = pin_memory
+        self.async_prefetch = (sys.platform != "win32") if async_prefetch is None else async_prefetch
         self._queue: queue.Queue = queue.Queue(maxsize=queue_size)
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        self._thread: Optional[threading.Thread] = None
+        self._sync_iter = None
+        self._sync_step = start_step
+        if self.async_prefetch:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        else:
+            self._sync_iter = iter(self.pipeline)
+
+    def _build_step(self, step: int, data_iter):
+        micro_batches = []
+        step_non_pad = 0
+        for _ in range(self.accum_steps):
+            padded_inputs = []
+            padded_targets = []
+            for _ in range(self.batch_size):
+                try:
+                    inp_t, tgt_t = next(data_iter)
+                except StopIteration:
+                    data_iter = iter(self.pipeline)
+                    inp_t, tgt_t = next(data_iter)
+                cur_len = len(inp_t)
+                step_non_pad += min(cur_len, self.max_seq_len)
+                if cur_len < self.max_seq_len:
+                    pad_len = self.max_seq_len - cur_len
+                    p_inp = torch.cat([inp_t, torch.full((pad_len,), self.pad_id, dtype=torch.long)])
+                    p_tgt = torch.cat([tgt_t, torch.full((pad_len,), -100, dtype=torch.long)])
+                else:
+                    p_inp = inp_t[: self.max_seq_len]
+                    p_tgt = tgt_t[: self.max_seq_len]
+                padded_inputs.append(p_inp)
+                padded_targets.append(p_tgt)
+
+            x_cpu = torch.stack(padded_inputs)
+            y_cpu = torch.stack(padded_targets)
+            if self.pin_memory:
+                x_cpu = x_cpu.pin_memory()
+                y_cpu = y_cpu.pin_memory()
+            micro_batches.append((x_cpu, y_cpu))
+
+        is_save_step = ((step + 1) % self.save_every == 0) or ((step + 1) == self.total_steps)
+        p_state = self.pipeline.get_state() if is_save_step else None
+        return (step, micro_batches, step_non_pad, p_state), data_iter
 
     def _run(self) -> None:
         try:
@@ -128,41 +171,10 @@ class _AsyncStepPrefetcher:
             for step in range(self.start_step, self.total_steps):
                 if self._stop_event.is_set():
                     return
-                micro_batches = []
-                step_non_pad = 0
-                for _ in range(self.accum_steps):
-                    padded_inputs = []
-                    padded_targets = []
-                    for _ in range(self.batch_size):
-                        try:
-                            inp_t, tgt_t = next(data_iter)
-                        except StopIteration:
-                            data_iter = iter(self.pipeline)
-                            inp_t, tgt_t = next(data_iter)
-                        cur_len = len(inp_t)
-                        step_non_pad += min(cur_len, self.max_seq_len)
-                        if cur_len < self.max_seq_len:
-                            pad_len = self.max_seq_len - cur_len
-                            p_inp = torch.cat([inp_t, torch.full((pad_len,), self.pad_id, dtype=torch.long)])
-                            p_tgt = torch.cat([tgt_t, torch.full((pad_len,), -100, dtype=torch.long)])
-                        else:
-                            p_inp = inp_t[: self.max_seq_len]
-                            p_tgt = tgt_t[: self.max_seq_len]
-                        padded_inputs.append(p_inp)
-                        padded_targets.append(p_tgt)
-
-                    x_cpu = torch.stack(padded_inputs)
-                    y_cpu = torch.stack(padded_targets)
-                    if self.pin_memory:
-                        x_cpu = x_cpu.pin_memory()
-                        y_cpu = y_cpu.pin_memory()
-                    micro_batches.append((x_cpu, y_cpu))
-
-                is_save_step = ((step + 1) % self.save_every == 0) or ((step + 1) == self.total_steps)
-                p_state = self.pipeline.get_state() if is_save_step else None
+                payload, data_iter = self._build_step(step, data_iter)
                 while not self._stop_event.is_set():
                     try:
-                        self._queue.put((step, micro_batches, step_non_pad, p_state), timeout=0.5)
+                        self._queue.put(payload, timeout=0.5)
                         break
                     except queue.Full:
                         continue
@@ -171,6 +183,12 @@ class _AsyncStepPrefetcher:
             self._queue.put(exc)
 
     def next_step(self):
+        if not self.async_prefetch:
+            if self._sync_step >= self.total_steps:
+                return None
+            payload, self._sync_iter = self._build_step(self._sync_step, self._sync_iter)
+            self._sync_step += 1
+            return payload
         item = self._queue.get()
         if isinstance(item, BaseException):
             raise item
@@ -183,7 +201,7 @@ class _AsyncStepPrefetcher:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
-        if self._thread.is_alive():
+        if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
 

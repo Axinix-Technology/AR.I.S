@@ -188,15 +188,24 @@ def handle_eval(args):
     """
     from aris.evaluation.eval_harness_v2 import evaluate_checkpoints
 
-    tok_path = Path(args.tokenizer) if args.tokenizer else TOKENIZER_PATH
-    ckpt_path = Path(args.checkpoint) if args.checkpoint else LM_CHECKPOINT_PATH
+    tok_path = Path(args.tokenizer) if args.tokenizer else None
+    if tok_path is not None and not tok_path.exists():
+        raise FileNotFoundError(f"Tokenizer not found: {tok_path}")
+
+    if args.checkpoint:
+        ckpt_path = Path(args.checkpoint)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+    else:
+        ckpt_path = LM_CHECKPOINT_PATH if LM_CHECKPOINT_PATH.exists() else None
 
     evaluate_checkpoints(
         device_name=args.device,
-        custom_ckpt=ckpt_path if ckpt_path.exists() else None,
-        custom_tok=tok_path if tok_path.exists() else None,
+        custom_ckpt=ckpt_path,
+        custom_tok=tok_path,
         max_samples=args.samples,
         output_path=Path(args.output) if args.output else None,
+        data_dir=Path(args.data_dir) if getattr(args, "data_dir", None) else None,
     )
 
 
@@ -288,6 +297,7 @@ def main():
     p_eval.add_argument("--checkpoint", type=str, default=None)
     p_eval.add_argument("--samples", type=int, default=100, help="Number of samples to evaluate per benchmark stage")
     p_eval.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Compute device")
+    p_eval.add_argument("--data-dir", type=str, default=None, help="Override data root directory (e.g. /kaggle/temp/aris_data)")
     p_eval.add_argument("--output", type=str, default=None, help="Path to write JSON results")
 
     # Merge Models

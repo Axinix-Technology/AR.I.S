@@ -38,6 +38,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from aris.configs.model_config import ArisConfig
+from aris.data.pipeline_v2 import resolve_data_path
+from aris.data.synthetic_stream import SyntheticStreamGenerator
 from aris.models.aris_lm import ArisLM
 from aris.tokenizer.bpe_tokenizer import ArisTokenizer
 
@@ -227,18 +229,26 @@ class ArisEvalHarnessV2:
         model: ArisLM,
         tokenizer: ArisTokenizer,
         device: torch.device = torch.device("cpu"),
+        data_dir: Optional[Path] = None,
     ):
         self.model = model.to(device)
         self.model.eval()
         self.tokenizer = tokenizer
         self.device = device
+        self.data_dir = Path(data_dir) if data_dir is not None else DATA_DIR
 
     @torch.no_grad()
-    def compute_held_out_nll(self, pairs: List[Tuple[str, str]], max_samples: int = 500) -> Tuple[float, float]:
-        """Computes average cross-entropy loss (NLL) and Bits-Per-Byte on prompt/response pairs."""
-        nlls = []
+    def compute_held_out_nll(
+        self,
+        pairs: List[Tuple[str, str]],
+        max_samples: int = 500,
+        full_sequence_loss: bool = False,
+    ) -> Tuple[float, float]:
+        """Computes token-weighted cross-entropy loss (NLL) and Bits-Per-Byte on prompt/response pairs."""
+        total_nll_sum = 0.0
+        total_valid_tokens = 0
         total_bytes = 0
-        total_tokens = 0
+        max_len = getattr(self.model.config, "max_seq_len", 384)
 
         for prompt, resp in pairs[:max_samples]:
             u_chat = self.tokenizer.format_chat_message("user", prompt)
@@ -246,25 +256,35 @@ class ArisEvalHarnessV2:
             u_toks = self.tokenizer.encode(u_chat, add_special_tokens=False)
             a_toks = self.tokenizer.encode(a_chat, add_special_tokens=False)
 
-            max_len = getattr(self.model.config, "max_seq_len", 384)
             full_seq = (u_toks + a_toks)[:max_len]
-            if len(full_seq) <= len(u_toks):
+            if len(full_seq) < 2:
                 continue
 
+            if full_sequence_loss:
+                tgt_list = list(full_seq)
+                byte_text = f"{prompt}\n{resp}"
+            else:
+                if len(full_seq) <= len(u_toks):
+                    continue
+                resp_len = len(full_seq) - len(u_toks)
+                tgt_list = [-100] * len(u_toks) + list(a_toks[:resp_len])
+                byte_text = resp
+
             inp = torch.tensor([full_seq], dtype=torch.long, device=self.device)
-            targets = torch.tensor([[-100] * len(u_toks) + list(a_toks[:len(full_seq) - len(u_toks)])], dtype=torch.long, device=self.device)
+            targets = torch.tensor([tgt_list], dtype=torch.long, device=self.device)
 
-            logits, loss, _ = self.model(inp, targets=targets)
-            if loss is not None and not torch.isnan(loss):
-                nlls.append(loss.item())
-                total_bytes += len(resp.encode("utf-8"))
-                total_tokens += len(a_toks)
+            _, loss, _ = self.model(inp, targets=targets)
+            valid_toks = sum(1 for t in tgt_list[1:] if t != -100)
+            if loss is not None and not torch.isnan(loss) and valid_toks > 0:
+                total_nll_sum += loss.item() * valid_toks
+                total_valid_tokens += valid_toks
+                total_bytes += max(1, len(byte_text.encode("utf-8")))
 
-        mean_nll = float(np.mean(nlls)) if nlls else 9.01
-        # Bits per byte = (mean_nll / ln(2)) * (tokens / bytes)
-        bytes_per_tok = (total_bytes / total_tokens) if total_tokens > 0 else 3.5
-        bpb = (mean_nll / math.log(2)) / bytes_per_tok if bytes_per_tok > 0 else 0.0
+        if total_valid_tokens == 0 or total_bytes == 0:
+            return 9.01, 0.0
 
+        mean_nll = total_nll_sum / total_valid_tokens
+        bpb = (total_nll_sum / math.log(2.0)) / total_bytes
         return mean_nll, bpb
 
     @torch.no_grad()
@@ -305,9 +325,10 @@ class ArisEvalHarnessV2:
     # Benchmark Evaluation Suites
     # -----------------------------------------------------------------
     def eval_gsm8k_test(self, max_samples: int = 200) -> Dict[str, Any]:
-        p = DATA_DIR / "gsm8k/test.parquet"
+        p = resolve_data_path(self.data_dir, "data/gsm8k/test.parquet")
         if not p.exists():
-            ensure_evaluation_datasets(DATA_DIR)
+            ensure_evaluation_datasets(self.data_dir)
+            p = resolve_data_path(self.data_dir, "data/gsm8k/test.parquet")
         if not p.exists():
             return {"task": "GSM8K Test", "samples": 0, "acc": 0.0, "ci_95": (0.0, 0.0), "stop_compliance": 0.0, "rep_rate": 0.0}
         tbl = pq.read_table(p)
@@ -338,9 +359,10 @@ class ArisEvalHarnessV2:
         }
 
     def eval_mbpp_test(self, max_samples: int = 100) -> Dict[str, Any]:
-        p = DATA_DIR / "mbpp/test.parquet"
+        p = resolve_data_path(self.data_dir, "data/mbpp/test.parquet")
         if not p.exists():
-            ensure_evaluation_datasets(DATA_DIR)
+            ensure_evaluation_datasets(self.data_dir)
+            p = resolve_data_path(self.data_dir, "data/mbpp/test.parquet")
         if not p.exists():
             return {"task": "MBPP Test (pass@1)", "samples": 0, "pass_at_1": 0.0, "ci_95": (0.0, 0.0), "stop_compliance": 0.0}
         tbl = pq.read_table(p)
@@ -376,22 +398,23 @@ class ArisEvalHarnessV2:
         }
 
     def eval_squad_validation(self, max_samples: int = 200) -> Dict[str, Any]:
-        p = DATA_DIR / "squad_v2/validation.parquet"
+        p = resolve_data_path(self.data_dir, "data/squad_v2/validation.parquet")
         if not p.exists():
-            ensure_evaluation_datasets(DATA_DIR)
+            ensure_evaluation_datasets(self.data_dir)
+            p = resolve_data_path(self.data_dir, "data/squad_v2/validation.parquet")
         if not p.exists():
             return {"task": "SQuAD v2 Validation", "samples": 0, "exact_match": 0.0, "em_ci_95": (0.0, 0.0), "f1_score": 0.0, "f1_ci_95": (0.0, 0.0)}
         tbl = pq.read_table(p)
-        rows = tbl.to_pylist()[:max_samples]
+        answerable_rows = [r for r in tbl.to_pylist() if r.get("answers", {}).get("text")][:max_samples]
         em_scores = []
         f1_scores = []
 
-        for r in rows:
+        for r in answerable_rows:
             q = r.get("question", "").strip()
             ctx = r.get("context", "").strip()
             answers = r.get("answers", {}).get("text", [])
             gt = answers[0].strip() if answers else ""
-            prompt = f"Context:\n{ctx[:400]}\n\nQuestion: {q}" if ctx else f"Question: {q}"
+            prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else f"Question: {q}"
             gen_text, _ = self.generate_greedy(prompt, max_new_tokens=32)
             em, f1 = compute_f1_and_em(gen_text, gt)
             em_scores.append(em)
@@ -400,23 +423,54 @@ class ArisEvalHarnessV2:
         mean_em, low_em, high_em = compute_bootstrap_ci(em_scores)
         mean_f1, low_f1, high_f1 = compute_bootstrap_ci(f1_scores)
         return {
-            "task": "SQuAD v2 Validation",
-            "samples": len(rows),
+            "task": "SQuAD v2 Validation (Answerable)",
+            "samples": len(answerable_rows),
             "exact_match": mean_em * 100.0,
             "em_ci_95": (low_em * 100.0, high_em * 100.0),
             "f1_score": mean_f1 * 100.0,
             "f1_ci_95": (low_f1 * 100.0, high_f1 * 100.0),
         }
 
+    def eval_disjoint_induction(self, num_samples: int = 100) -> Dict[str, Any]:
+        """
+        Tests 100% disjoint in-context induction (H1-H4) with distractors from SyntheticStreamGenerator.
+        Measures both exact target retrieval and distractor-confusion rate.
+        """
+        gen_stream = SyntheticStreamGenerator(seed=2026)
+        correct_scores = []
+        distractor_hits = []
+        for idx in range(num_samples):
+            prompt, expected, distractors = gen_stream.generate_held_out_sample(idx % 4)
+            gen_text, _ = self.generate_greedy(prompt, max_new_tokens=20)
+            exp_clean = expected.strip()
+            has_target = bool(re.search(rf"\b{re.escape(exp_clean)}\b", gen_text, re.IGNORECASE))
+            hit_distractor = any(
+                bool(re.search(rf"\b{re.escape(d.strip())}\b", gen_text, re.IGNORECASE))
+                for d in distractors
+                if d and d.strip().lower() != exp_clean.lower()
+            )
+            correct_scores.append(1.0 if (has_target and not hit_distractor) else 0.0)
+            distractor_hits.append(1.0 if hit_distractor else 0.0)
+
+        mean_acc, low_acc, high_acc = compute_bootstrap_ci(correct_scores)
+        return {
+            "samples": num_samples,
+            "induction_acc": mean_acc * 100.0,
+            "induction_ci_95": (low_acc * 100.0, high_acc * 100.0),
+            "distractor_confusion_rate": float(np.mean(distractor_hits)) * 100.0 if distractor_hits else 0.0,
+        }
+
     def eval_synthetic_probes(self) -> Dict[str, Any]:
-        # 1. Copy Probe (100 samples) - strict trimmed match (no loose substring)
+        # 1. Copy Probe (100 samples) - exact match + lead-token match (for Phase 1 pretrain base models)
         words = ["apple", "river", "tensor", "matrix", "agent", "galaxy", "logic", "syntax", "neuron", "gradient"]
-        copy_scores = []
+        copy_exact = []
+        copy_lead = []
         for i in range(100):
             w = words[i % len(words)]
             p = f"Repeat the following word exactly: {w}"
             gen, _ = self.generate_greedy(p, max_new_tokens=10)
-            copy_scores.append(1.0 if gen.strip().lower() == w.lower() else 0.0)
+            copy_exact.append(1.0 if gen.strip().lower() == w.lower() else 0.0)
+            copy_lead.append(1.0 if re.match(rf"^\s*{re.escape(w)}\b", gen, re.IGNORECASE) else 0.0)
 
         # 2. 2-Digit Add Probe (100 samples) - exact word-boundary numeric match
         add_scores = []
@@ -428,11 +482,13 @@ class ArisEvalHarnessV2:
             gen, _ = self.generate_greedy(p, max_new_tokens=10)
             add_scores.append(1.0 if re.search(rf"\b{re.escape(expected_sum)}\b", gen) else 0.0)
 
-        mean_copy, low_c, high_c = compute_bootstrap_ci(copy_scores)
+        mean_copy, low_c, high_c = compute_bootstrap_ci(copy_exact)
+        mean_lead, _, _ = compute_bootstrap_ci(copy_lead)
         mean_add, low_a, high_a = compute_bootstrap_ci(add_scores)
 
         return {
             "copy_probe_acc": mean_copy * 100.0,
+            "copy_lead_acc": mean_lead * 100.0,
             "copy_ci_95": (low_c * 100.0, high_c * 100.0),
             "add_probe_acc": mean_add * 100.0,
             "add_ci_95": (low_a * 100.0, high_a * 100.0),
@@ -471,16 +527,19 @@ def evaluate_checkpoints(
     custom_tok: Optional[Path] = None,
     max_samples: int = 100,
     output_path: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
 ):
     print("=" * 105)
     print("STEP 3: CLEAN EVAL HARNESS V2 - HELD-OUT SCORECARD BENCHMARK")
     print("=" * 105)
 
+    resolved_data_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("ARIS_DATA_DIR", DATA_DIR))
     if device_name == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(device_name)
     print(f"Target Device: {device}")
+    print(f"Data Root:     {resolved_data_dir}")
 
     if custom_ckpt:
         checkpoints = [("Target Checkpoint", Path(custom_ckpt))]
@@ -490,8 +549,19 @@ def evaluate_checkpoints(
             ("Step 21,250 (Models Continuation Checkpoint)", BASE_DIR / "models/aris_lm_checkpoint.pt"),
         ]
 
+    # Inspect checkpoint vocab_size first when custom_tok is omitted
+    ckpt_vocab_size = None
+    if custom_ckpt and Path(custom_ckpt).exists():
+        try:
+            meta = torch.load(custom_ckpt, map_location="cpu", weights_only=False)
+            ckpt_vocab_size = meta.get("config", {}).get("vocab_size")
+        except Exception:
+            ckpt_vocab_size = None
+
     if custom_tok:
         tok_path = Path(custom_tok)
+    elif ckpt_vocab_size is not None and ckpt_vocab_size >= 16384 and (MODELS_DIR / "aris_bpe_tokenizer_v3.json").exists():
+        tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
     elif (
         custom_ckpt is not None
         and ("gen3" in str(custom_ckpt).lower() or "medium" in str(custom_ckpt).lower())
@@ -508,37 +578,50 @@ def evaluate_checkpoints(
     print(f"Loaded Tokenizer: {tok_path.name} (Vocab: {tokenizer.vocab_size:,})")
 
     # Ensure held-out test splits exist (auto-fetch if in clean cloud/kaggle environment)
-    ensure_evaluation_datasets(DATA_DIR)
+    ensure_evaluation_datasets(resolved_data_dir)
 
-    # Assemble clean held-out pairs for NLL evaluation
+    # Assemble clean held-out pairs per corpus for token-weighted NLL evaluation
     print("Assembling clean held-out test splits...")
-    held_out_pairs = []
+    corpus_pairs: Dict[str, List[Tuple[str, str]]] = {
+        "gsm8k_test": [],
+        "squad_val": [],
+        "ultrachat_test_gen": [],
+        "ultrachat_test_sft": [],
+    }
 
-    # GSM8K Test
-    gsm_file = DATA_DIR / "gsm8k/test.parquet"
+    gsm_file = resolve_data_path(resolved_data_dir, "data/gsm8k/test.parquet")
     if gsm_file.exists():
         gsm_tbl = pq.read_table(gsm_file)
         for r in gsm_tbl.to_pylist()[:max_samples]:
-            held_out_pairs.append((r["question"], r["answer"]))
+            corpus_pairs["gsm8k_test"].append((r["question"], r["answer"]))
 
-    # SQuAD Validation
-    sq_file = DATA_DIR / "squad_v2/validation.parquet"
+    sq_file = resolve_data_path(resolved_data_dir, "data/squad_v2/validation.parquet")
     if sq_file.exists():
         sq_tbl = pq.read_table(sq_file)
-        for r in sq_tbl.to_pylist()[:max_samples]:
+        for r in sq_tbl.to_pylist():
             ans = r.get("answers", {}).get("text", [])
             if ans:
-                held_out_pairs.append((r["question"], ans[0]))
+                ctx = (r.get("context") or "").strip()
+                q = (r.get("question") or "").strip()
+                prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else q
+                corpus_pairs["squad_val"].append((prompt, ans[0]))
+                if len(corpus_pairs["squad_val"]) >= max_samples:
+                    break
 
-    # UltraChat Test Gen (if available)
-    uc_file = DATA_DIR / "ultrachat_200k/data/test_gen-00000-of-00001-3d4cd8309148a71f.parquet"
-    if uc_file.exists():
-        uc_tbl = pq.read_table(uc_file, columns=["messages"])
-        for d in uc_tbl["messages"][:max_samples].to_pylist():
-            if d and len(d) >= 2:
-                held_out_pairs.append((d[0].get("content", ""), d[1].get("content", "")))
+    for split_key, fname in [
+        ("ultrachat_test_gen", "data/ultrachat_200k/data/test_gen-00000-of-00001-3d4cd8309148a71f.parquet"),
+        ("ultrachat_test_sft", "data/ultrachat_200k/data/test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet"),
+    ]:
+        uc_file = resolve_data_path(resolved_data_dir, fname)
+        if uc_file.exists():
+            uc_tbl = pq.read_table(uc_file, columns=["messages"])
+            for d in uc_tbl["messages"][:max_samples].to_pylist():
+                if d and len(d) >= 2:
+                    corpus_pairs[split_key].append((d[0].get("content", ""), d[1].get("content", "")))
 
-    print(f"Total Held-Out Validation Pairs: {len(held_out_pairs):,}\n")
+    held_out_pairs = [pair for plist in corpus_pairs.values() for pair in plist]
+    print(f"Total Held-Out Validation Pairs: {len(held_out_pairs):,} "
+          f"({{k: len(v) for k, v in corpus_pairs.items()}})\n")
 
     # Baseline 1: Uniform LM
     uniform_nll = math.log(tokenizer.vocab_size)
@@ -568,28 +651,41 @@ def evaluate_checkpoints(
         model = ArisLM(cfg).to(device)
         model.load_state_dict(state_dict["model_state_dict"])
 
-        harness = ArisEvalHarnessV2(model=model, tokenizer=tokenizer, device=device)
+        harness = ArisEvalHarnessV2(model=model, tokenizer=tokenizer, device=device, data_dir=resolved_data_dir)
+        is_pretrain_ckpt = bool(state_dict.get("pretrain_mode", False))
 
-        # 1. Held-out NLL & BPB
-        nll, bpb = harness.compute_held_out_nll(held_out_pairs, max_samples=max_samples)
+        # 1. Token-Weighted Held-Out NLL & BPB (Full-Sequence Pretrain + Response-Only SFT + Per-Corpus)
+        nll, bpb = harness.compute_held_out_nll(held_out_pairs, max_samples=max_samples * 4, full_sequence_loss=is_pretrain_ckpt)
+        per_corpus_nll = {}
+        for cname, plist in corpus_pairs.items():
+            if plist:
+                c_nll, c_bpb = harness.compute_held_out_nll(plist, max_samples=max_samples, full_sequence_loss=is_pretrain_ckpt)
+                per_corpus_nll[cname] = {"nll": c_nll, "bpb": c_bpb}
 
-        # 2. GSM8K Test
+        # 2. Disjoint In-Context Induction (H1-H4) & Distractor Resistance
+        ind_res = harness.eval_disjoint_induction(num_samples=min(100, max_samples))
+
+        # 3. GSM8K Test
         gsm_res = harness.eval_gsm8k_test(max_samples=max_samples)
 
-        # 3. MBPP Test
+        # 4. MBPP Test
         mbpp_res = harness.eval_mbpp_test(max_samples=max(10, max_samples // 2))
 
-        # 4. SQuAD Validation
+        # 5. SQuAD Validation (Answerable, Full Context)
         squad_res = harness.eval_squad_validation(max_samples=max_samples)
 
-        # 5. Synthetic Probes
+        # 6. Synthetic Probes
         probes_res = harness.eval_synthetic_probes()
 
         rec = {
             "checkpoint": label,
+            "pretrain_mode": is_pretrain_ckpt,
             "device": str(device),
             "held_out_nll": nll,
             "bpb": bpb,
+            "per_corpus_nll": per_corpus_nll,
+            "induction_acc": ind_res["induction_acc"],
+            "distractor_confusion_rate": ind_res["distractor_confusion_rate"],
             "gsm8k_acc": gsm_res["acc"],
             "gsm8k_ci": gsm_res["ci_95"],
             "mbpp_pass1": mbpp_res["pass_at_1"],
@@ -599,21 +695,29 @@ def evaluate_checkpoints(
             "stop_compliance": gsm_res["stop_compliance"],
             "rep_rate": gsm_res["rep_rate"],
             "copy_probe": probes_res["copy_probe_acc"],
+            "copy_lead": probes_res["copy_lead_acc"],
             "add_probe": probes_res["add_probe_acc"],
         }
         scorecard_records.append(rec)
 
-    # Print Official Legacy Table
-    print("\n" + "=" * 115)
-    print("OFFICIAL CLEAN SCORECARD (CLEAN HELD-OUT SPLITS)")
-    print("All scores evaluated on clean held-out tests with strict Decimal parser & sandboxed runner.")
-    print("=" * 115)
-    print(f"{'Checkpoint':38} | {'Held-Out NLL':13} | {'BPB':6} | {'GSM8K Acc (95% CI)':20} | {'MBPP p@1':9} | {'SQuAD F1':9} | {'Stop%':6} | {'Copy%':6}")
-    print("-" * 115)
+    # Print Official Clean Scorecard
+    print("\n" + "=" * 125)
+    print("OFFICIAL CLEAN SCORECARD (TOKEN-WEIGHTED HELD-OUT SPLITS + DISJOINT INDUCTION)")
+    print("=" * 125)
+    print(f"{'Checkpoint':30} | {'NLL':7} | {'BPB':5} | {'Induct%':7} | {'DistErr%':8} | {'GSM8K%':18} | {'MBPP p@1':8} | {'SQuAD F1':8} | {'Stop%':6} | {'CopyLead%':9}")
+    print("-" * 125)
 
     for r in scorecard_records:
         ci_str = f"{r['gsm8k_acc']:.1f}% [{r['gsm8k_ci'][0]:.1f}-{r['gsm8k_ci'][1]:.1f}]"
-        print(f"{r['checkpoint']:38} | {r['held_out_nll']:10.4f} n | {r['bpb']:5.2f} | {ci_str:20} | {r['mbpp_pass1']:7.1f}% | {r['squad_f1']:7.1f}% | {r['stop_compliance']:5.1f}% | {r['copy_probe']:5.1f}%")
+        print(
+            f"{r['checkpoint']:30} | {r['held_out_nll']:7.4f} | {r['bpb']:5.2f} | "
+            f"{r['induction_acc']:6.1f}% | {r['distractor_confusion_rate']:7.1f}% | "
+            f"{ci_str:18} | {r['mbpp_pass1']:7.1f}% | {r['squad_f1']:7.1f}% | "
+            f"{r['stop_compliance']:5.1f}% | {r['copy_lead']:8.1f}%"
+        )
+        if r.get("per_corpus_nll"):
+            parts = [f"{k}={v['nll']:.3f} ({v['bpb']:.2f} bpb)" for k, v in r["per_corpus_nll"].items()]
+            print("  Per-Corpus NLL: " + " | ".join(parts))
 
     if output_path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -630,6 +734,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to checkpoint .pt")
     parser.add_argument("--tokenizer", type=str, default=None, help="Path to tokenizer .json")
     parser.add_argument("--max-samples", type=int, default=100, help="Max test samples per task")
+    parser.add_argument("--data-dir", type=str, default=None, help="Override data root directory (e.g. /kaggle/temp/aris_data)")
     parser.add_argument("--output", type=str, default=None, help="Path to write JSON results")
     args = parser.parse_args()
 
@@ -639,4 +744,5 @@ if __name__ == "__main__":
         custom_tok=Path(args.tokenizer) if args.tokenizer else None,
         max_samples=args.max_samples,
         output_path=Path(args.output) if args.output else None,
+        data_dir=Path(args.data_dir) if args.data_dir else None,
     )
