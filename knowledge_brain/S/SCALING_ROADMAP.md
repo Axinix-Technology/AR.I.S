@@ -13,7 +13,7 @@ $$\text{Gen 1: } 11.5\text{M} \longrightarrow \text{Gen 2: } 23\text{M} \longrig
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Gen 1** *(Current)* | 384 | 6 | 6 / 2 | **~11.5 Million** | ~46 MB | ~1.5 sec / batch | 40,000 steps (Foundational reasoning & syntax) |
 | **Gen 2** | 512 | 8 | 8 / 2 | **~23.0 Million** | ~92 MB | ~2.5 sec / batch | 60,000 steps (Compound math & multi-turn code) |
-| **Gen 3** | 640 | 12 | 10 / 2 | **~46.0 Million** | ~184 MB | ~4.5 sec / batch | 80,000 steps (Complex deduction & tool syntax) |
+| **Gen 3** | 640 | 12 | 10 / 2 | **63.59 Million** *(with 16k V3 vocab)* | ~254 MB | ~4.5 sec / batch | 80,000 steps (Complex deduction & tool syntax) |
 | **Gen 4** *(Server Ready)* | 896 | 16 | 14 / 2 | **~92.0 Million** | ~368 MB | Fast (GPU Server) | Server deployment baseline |
 
 ---

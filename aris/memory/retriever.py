@@ -39,7 +39,8 @@ class HybridGraphRetriever:
 
     def encode_text(self, text: str) -> Optional[List[float]]:
         """
-        Derives dense embedding representation from model's token embeddings.
+        Derives contextual dense embedding representation from ArisLM's final transformer
+        hidden states (falling back to tok_emb only if the model lacks encode_hidden).
         """
         if not self.tokenizer or not self.model or not text.strip():
             return None
@@ -48,13 +49,16 @@ class HybridGraphRetriever:
         if not tokens:
             return None
 
+        max_len = getattr(getattr(self.model, "config", None), "max_seq_len", 384)
+        tokens = tokens[:max_len]
+
         with torch.no_grad():
             token_tensor = torch.tensor([tokens], dtype=torch.long, device=self.device)
-            # Use model's token embedding table (tok_emb)
-            embeds = self.model.tok_emb(token_tensor)  # (1, seq_len, embed_dim)
-            # Mean pooling over tokens
-            pooled = embeds.mean(dim=1).squeeze(0)  # (embed_dim,)
-            # Normalize
+            if hasattr(self.model, "encode_hidden"):
+                embeds = self.model.encode_hidden(token_tensor)
+            else:
+                embeds = self.model.tok_emb(token_tensor)
+            pooled = embeds.mean(dim=1).squeeze(0)
             norm = torch.norm(pooled, p=2)
             if norm > 0:
                 pooled = pooled / norm

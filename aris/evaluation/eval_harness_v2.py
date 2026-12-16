@@ -246,7 +246,8 @@ class ArisEvalHarnessV2:
             u_toks = self.tokenizer.encode(u_chat, add_special_tokens=False)
             a_toks = self.tokenizer.encode(a_chat, add_special_tokens=False)
 
-            full_seq = (u_toks + a_toks)[:384]
+            max_len = getattr(self.model.config, "max_seq_len", 384)
+            full_seq = (u_toks + a_toks)[:max_len]
             if len(full_seq) <= len(u_toks):
                 continue
 
@@ -408,16 +409,16 @@ class ArisEvalHarnessV2:
         }
 
     def eval_synthetic_probes(self) -> Dict[str, Any]:
-        # 1. Copy Probe (100 samples)
+        # 1. Copy Probe (100 samples) - strict trimmed match (no loose substring)
         words = ["apple", "river", "tensor", "matrix", "agent", "galaxy", "logic", "syntax", "neuron", "gradient"]
         copy_scores = []
         for i in range(100):
             w = words[i % len(words)]
             p = f"Repeat the following word exactly: {w}"
             gen, _ = self.generate_greedy(p, max_new_tokens=10)
-            copy_scores.append(1.0 if w.lower() in gen.lower() else 0.0)
+            copy_scores.append(1.0 if gen.strip().lower() == w.lower() else 0.0)
 
-        # 2. 2-Digit Add Probe (100 samples)
+        # 2. 2-Digit Add Probe (100 samples) - exact word-boundary numeric match
         add_scores = []
         for i in range(100):
             a = 10 + (i % 40)
@@ -425,7 +426,7 @@ class ArisEvalHarnessV2:
             expected_sum = str(a + b)
             p = f"Calculate: {a} + {b} = "
             gen, _ = self.generate_greedy(p, max_new_tokens=10)
-            add_scores.append(1.0 if expected_sum in gen else 0.0)
+            add_scores.append(1.0 if re.search(rf"\b{re.escape(expected_sum)}\b", gen) else 0.0)
 
         mean_copy, low_c, high_c = compute_bootstrap_ci(copy_scores)
         mean_add, low_a, high_a = compute_bootstrap_ci(add_scores)
@@ -456,7 +457,9 @@ def ensure_evaluation_datasets(data_dir: Path):
                 shutil.copyfile(src, dest)
                 print(f"  Saved {dest.name} ({dest.stat().st_size / 1024:.1f} KB)")
     except Exception as e:
-        print(f"Dataset auto-fetch note: {e}")
+        missing = [str(dest) for dest in eval_files if not dest.exists()]
+        if missing:
+            raise RuntimeError(f"Failed to fetch required held-out evaluation datasets {missing}: {e}") from e
 
 
 # =====================================================================
@@ -489,8 +492,16 @@ def evaluate_checkpoints(
 
     if custom_tok:
         tok_path = Path(custom_tok)
+    elif (
+        custom_ckpt is not None
+        and ("gen3" in str(custom_ckpt).lower() or "medium" in str(custom_ckpt).lower())
+        and (MODELS_DIR / "aris_bpe_tokenizer_v3.json").exists()
+    ):
+        tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
     elif (MODELS_DIR / "aris_bpe_tokenizer_v2.json").exists():
         tok_path = MODELS_DIR / "aris_bpe_tokenizer_v2.json"
+    elif (MODELS_DIR / "aris_bpe_tokenizer_v3.json").exists():
+        tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
     else:
         tok_path = MODELS_DIR / "aris_bpe_tokenizer.json"
     tokenizer = ArisTokenizer.load(tok_path)

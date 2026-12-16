@@ -69,10 +69,23 @@ def handle_train_lm(args):
         backup_dir = Path(args.backup_dir)
     elif Path("/content/drive/MyDrive").exists():
         backup_dir = Path("/content/drive/MyDrive/ARIS_backup")
+    elif Path("/kaggle/working").exists():
+        from aris.config import MODELS_DIR
+        try:
+            MODELS_DIR.resolve().relative_to(Path("/kaggle/working").resolve())
+        except ValueError:
+            backup_dir = Path("/kaggle/working/aris_backups")
 
     w_steps = args.warmup_steps
     if getattr(args, "pilot", False) and args.warmup_steps == 500:
         w_steps = 100
+
+    milestone_steps = None
+    if getattr(args, "milestone_steps", None):
+        try:
+            milestone_steps = [int(s.strip()) for s in args.milestone_steps.split(",") if s.strip()]
+        except Exception:
+            milestone_steps = [7500, 10000, 15000, 20000]
 
     ArisTrainer.train_proven(
         rung=args.rung,
@@ -92,6 +105,11 @@ def handle_train_lm(args):
         resume_from=args.resume_from,
         resume=args.resume,
         backup_dir=backup_dir,
+        milestone_steps=milestone_steps,
+        data_dir=Path(args.data_dir) if getattr(args, "data_dir", None) else None,
+        decontaminate_13gram=getattr(args, "decontaminate", True),
+        allow_batch_change=getattr(args, "allow_batch_change", False),
+        pretrain=getattr(args, "pretrain", False),
     )
 
 
@@ -247,7 +265,12 @@ def main():
     p_lm.add_argument("--checkpoint-name", type=str, default=None, help="Custom checkpoint filename to save")
     p_lm.add_argument("--resume-from", type=str, default=None, help="Explicit checkpoint path to resume from")
     p_lm.add_argument("--no-resume", dest="resume", action="store_false", help="Do not resume from existing checkpoint")
-    p_lm.add_argument("--backup-dir", type=str, default=None, help="Directory to mirror checkpoints upon every save (Google Drive)")
+    p_lm.add_argument("--backup-dir", type=str, default=None, help="Directory to mirror checkpoints upon every save (Google Drive or Kaggle)")
+    p_lm.add_argument("--milestone-steps", type=str, default="7500,10000,15000,20000", help="Comma-separated milestone step counts at which to archive checkpoints")
+    p_lm.add_argument("--data-dir", type=str, default=None, help="Override data root directory (e.g. /kaggle/temp/aris_data or /kaggle/input/...)")
+    p_lm.add_argument("--no-decontaminate", dest="decontaminate", action="store_false", help="Disable 13-gram held-out decontamination (enabled by default)")
+    p_lm.add_argument("--allow-batch-change", action="store_true", help="Allow resuming with a different batch_size*accum_steps and rescale remaining steps")
+    p_lm.add_argument("--pretrain", action="store_true", help="Phase 1 unmasked causal pretraining across all tokens before SFT")
 
     # Chat
     p_chat = subparsers.add_parser("chat", help="Start interactive dialogue session with ArisLM")

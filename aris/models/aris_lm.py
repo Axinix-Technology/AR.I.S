@@ -79,6 +79,16 @@ class ArisLM(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    @torch.no_grad()
+    def encode_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Returns normalized contextual transformer hidden states (B, T, embed_dim) prior to lm_head."""
+        _, T = input_ids.size()
+        cos, sin = self.rope(seq_len=T, offset=0)
+        x = self.tok_emb(input_ids)
+        for block in self.blocks:
+            x, _ = block(x, cos=cos, sin=sin, kv_cache=None, use_cache=False)
+        return self.norm_f(x)
+
     def forward(
         self,
         input_ids: torch.Tensor,

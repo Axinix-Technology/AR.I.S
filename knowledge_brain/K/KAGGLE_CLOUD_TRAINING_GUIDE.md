@@ -31,20 +31,17 @@ Kaggle provides **30 hours per week of free Dual Nvidia T4 or P100 GPUs**, 30 GB
 
 ### Cell 3: (Optional) Bring Your Checkpoint or Custom Chat
 If you want to continue from your laptop's current checkpoint:
-1. On the right sidebar, click **"Add Input"** $\to$ **"Upload"** $\to$ select your `aris_lm_checkpoint.pt`.
+1. On the right sidebar, click **"Add Input"** $\to$ **"Upload"** $\to$ select your `aris_lm_clean_small_10x.pt` (or `aris_lm_clean_gen3_15x.pt`).
 2. Copy it into the project folder:
 ```bash
-!cp /kaggle/input/<dataset-name>/aris_lm_checkpoint.pt models/
+!cp /kaggle/input/<dataset-name>/aris_lm_clean_small_10x.pt models/
 ```
 
 ### Cell 4: Launch Blazing-Fast GPU Training
 On a T4 GPU, batch sizes can be increased to 16 with zero accumulation delay:
 ```bash
-# Balanced training across all pillars:
-!python run.py train-lm --steps 5000 --batch-size 16 --accum-steps 2 --log-every 50 --save-every 500
-
-# Or focus on Stage 3 & 4 Causal Reasoning:
-!python run.py train-lm --focus reasoning --steps 5000 --batch-size 16 --accum-steps 2
+# Balanced training across all pillars (datasets in /kaggle/temp/aris_data, backups in /kaggle/working/aris_backups):
+!python run.py train-lm --rung small --steps 5000 --batch-size 16 --accum-steps 2 --log-every 50 --save-every 500 --data-dir /kaggle/temp/aris_data --backup-dir /kaggle/working/aris_backups
 ```
 
 ### Cell 5: Evaluate the Milestone Scorecard
@@ -53,16 +50,16 @@ On a T4 GPU, batch sizes can be increased to 16 with zero accumulation delay:
 ```
 
 ### Cell 6: Prepare the Trained Model for 1-Click Download
-Kaggle allows you to download any file placed in `/kaggle/working/`:
+Kaggle automatically mirrors checkpoints to `/kaggle/working/aris_backups/` when `--backup-dir /kaggle/working/aris_backups` is set (or via auto-detection):
 ```bash
-!cp models/aris_lm_checkpoint.pt /kaggle/working/
+!ls -lh /kaggle/working/aris_backups/
 ```
 
 ---
 
 ## 4. How to Download the `.pt` File from Kaggle to Your Laptop
 
-1. In the right-hand panel under **Output** (`/kaggle/working/`), find `aris_lm_checkpoint.pt`.
+1. In the right-hand panel under **Output** (`/kaggle/working/aris_backups/`), find `aris_lm_clean_small_10x.pt` (or `aris_lm_clean_gen3_15x.pt`).
 2. Click the three dots (`...`) next to the file name.
 3. Click **"Download"**.
 4. Move the downloaded file into your laptop's `AR.I.S/models/aris_lm_checkpoint.pt`.

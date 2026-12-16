@@ -14,7 +14,7 @@ Executes the proven manifest-driven data pipeline (`ArisDataPipelineV2`) with ze
 # Train Small (26.75M) on 10x Chinchilla budget
 python run.py train-lm --rung small --budget-mult 10.0 --device cuda
 
-# Train Gen 3 (58.34M, 2x Scaling)
+# Train Gen 3 (63.59M, 2x Scaling with V3 16k Tokenizer)
 python run.py train-lm --rung gen3 --budget-mult 10.0 --device cuda
 
 # Quick 1.0x Pilot Run
@@ -22,7 +22,7 @@ python run.py train-lm --rung small --pilot
 ```
 
 **Key Parameters**:
-- `--rung`: `small` (26.75M params, $d=512, L=8$), `medium` / `gen3` (58.34M params, $d=640, L=12$), `pico` (7.63M params, $d=256, L=4$).
+- `--rung`: `small` (26.75M params, $d=512, L=8$), `medium` / `gen3` (63.59M params, $d=640, L=12, V=16384$), `pico` (5.05M params, $d=256, L=4$).
 - `--budget-mult`: Chinchilla scaling multiple (default: `10.0`).
 - `--resume-from`: Path to explicit checkpoint to continue training.
 - `--save-every`: Checkpoint save frequency (milestones archived every 2,500 steps).

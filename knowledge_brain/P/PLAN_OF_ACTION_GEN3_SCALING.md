@@ -23,12 +23,12 @@ Detailed operational specifications are maintained in [.agents/plan_of_action.md
 
 ---
 
-## 3. Gen 3 (53.5M) $2\times$ Parameter Scaling Specification
+## 3. Gen 3 (63.59M with V3 16k Tokenizer; 53.5M was 8k-vocab estimate) $2\times$ Parameter Scaling Specification
 - **Hidden Dim ($d_{model}$)**: 640
 - **Layers ($L$)**: 12 (50% deeper multi-hop relational capacity)
 - **Attention**: GQA with 10 query heads, 2 KV heads (head dim 64)
 - **SwiGLU ($d_{ff}$)**: 1,792
-- **Parameters**: 53,494,784 (~53.5M)
+- **Parameters**: 63,585,920 (~63.59M with `vocab_size=16384`; 53,494,784 was pre-V3-tokenizer estimate)
 - **5 Cognitive Curricula**:
   1. Deep Chain-of-Thought Reasoning (`<|thought|>` via Open-Thoughts)
   2. Competition Math & Multi-Step Logic (NuminaMath / Hendrycks MATH)

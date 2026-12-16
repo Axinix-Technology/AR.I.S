@@ -53,7 +53,7 @@ class ArisConfig:
         Standardized Model Rungs:
           - 'small':  26.75M params (d=512, L=8, n_q=8, n_kv=2, ff=1408, seq=384, vocab=8,192)
           - 'medium' / 'gen3': 63.59M params (d=640, L=12, n_q=10, n_kv=2, ff=1792, seq=1,024, vocab=16,384)
-          - 'pico':   7.63M params  (d=256, L=4, n_q=4, n_kv=2, ff=704, seq=384, vocab=8,192)
+          - 'pico':   5.05M params  (d=256, L=4, n_q=4, n_kv=2, ff=704, seq=384, vocab=8,192)
         """
         rung_lower = rung.lower()
         if rung_lower in ("medium", "gen3"):

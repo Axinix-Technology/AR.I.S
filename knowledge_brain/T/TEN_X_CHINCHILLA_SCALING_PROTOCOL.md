@@ -63,7 +63,7 @@ where $\rho = 1.15$, penalizing previously generated tokens without altering zer
 %cd AR.I.S
 !git checkout main
 !git pull
-!pip install -q datasets huggingface_hub pyarrow
+!pip install -q -r requirements.txt
 ```
 
 ### Cell 2: Download Foundation & High-Density QA Corpora
@@ -73,13 +73,13 @@ where $\rho = 1.15$, penalizing previously generated tokens without altering zer
 
 ### Cell 3: Launch 10× Chinchilla Clean Training (~4.8 Hours)
 ```bash
-!python aris/training/train_clean.py \
+!python run.py train-lm \
   --rung small \
   --budget-mult 10.0 \
   --device cuda \
   --save-every 500 \
   --log-every 50 \
-  --checkpoint aris_lm_clean_small_10x.pt
+  --checkpoint-name aris_lm_clean_small_10x.pt
 ```
 
 ### Cell 4: Evaluate Checkpoint on Held-Out Benchmark Scorecard

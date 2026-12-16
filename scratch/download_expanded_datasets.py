@@ -87,17 +87,47 @@ def download_vision():
         print(f"[3/10] Vision detail_23k already present: {dest.stat().st_size / (1024*1024):.2f} MB")
 
 
+def _hf_download_with_retry(repo_id: str, filename: str, dest: Path, max_retries: int = 3) -> None:
+    """Downloads a file from HuggingFace Hub with retry/backoff and non-empty verification."""
+    import time
+    for attempt in range(1, max_retries + 1):
+        try:
+            src = hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset", token=HF_TOKEN)
+            tmp_dest = dest.with_name(f"{dest.name}.tmp")
+            shutil.copyfile(src, tmp_dest)
+            if tmp_dest.stat().st_size == 0:
+                raise RuntimeError(f"Downloaded empty file for {filename}")
+            os.replace(tmp_dest, dest)
+            return
+        except Exception as exc:
+            if attempt == max_retries:
+                raise RuntimeError(f"Failed to download {repo_id}/{filename} after {max_retries} attempts: {exc}") from exc
+            wait_sec = 2 ** attempt
+            print(f"       [Retry {attempt}/{max_retries}] {filename} failed ({exc}); retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+
+
 def download_ultrachat():
     uc_dir = DATA_DIR / "ultrachat_200k" / "data"
     uc_dir.mkdir(parents=True, exist_ok=True)
-    dest = uc_dir / "train_sft.parquet"
-    if not dest.exists():
-        print("[4/10] Downloading UltraChat SFT (HuggingFaceH4/ultrachat_200k)...")
-        src = hf_hub_download(repo_id="HuggingFaceH4/ultrachat_200k", filename="data/test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet", repo_type="dataset", token=HF_TOKEN)
-        shutil.copyfile(src, dest)
-        print(f"       UltraChat saved: {dest.stat().st_size / (1024*1024):.2f} MB")
-    else:
-        print(f"[4/10] UltraChat already present: {dest.stat().st_size / (1024*1024):.2f} MB")
+    shards = [
+        "train_gen-00000-of-00003-a6c9fb894be3e50b.parquet",
+        "train_gen-00001-of-00003-d6a0402e417f35ca.parquet",
+        "train_gen-00002-of-00003-c0db75b92a2f48fd.parquet",
+        "train_sft-00000-of-00003-a3ecf92756993583.parquet",
+        "train_sft-00001-of-00003-0a1804bcb6ae92c6.parquet",
+        "train_sft-00002-of-00003-ee46ed25cfae92c6.parquet",
+        "test_gen-00000-of-00001-3d4cd8309148a71f.parquet",
+        "test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet",
+    ]
+    for shard in shards:
+        dest = uc_dir / shard
+        if not dest.exists():
+            print(f"[4/10] Downloading UltraChat shard {shard}...")
+            _hf_download_with_retry("HuggingFaceH4/ultrachat_200k", f"data/{shard}", dest)
+            print(f"       UltraChat saved: {dest.stat().st_size / (1024*1024):.2f} MB")
+        else:
+            print(f"[4/10] UltraChat shard already present: {shard} ({dest.stat().st_size / (1024*1024):.2f} MB)")
 
 
 def download_squad():
@@ -183,20 +213,19 @@ def download_smoltalk():
 def download_hotpotqa():
     hp_dir = DATA_DIR / "hotpotqa" / "distractor"
     hp_dir.mkdir(parents=True, exist_ok=True)
-    dest_train = hp_dir / "train-00000-of-00002.parquet"
-    if not dest_train.exists():
-        print("[9/10] Downloading HotpotQA Multi-Hop train (hotpotqa/hotpot_qa)...")
-        src = hf_hub_download(repo_id="hotpotqa/hotpot_qa", filename="distractor/train-00000-of-00002.parquet", repo_type="dataset", token=HF_TOKEN)
-        shutil.copyfile(src, dest_train)
-        print(f"       HotpotQA train saved: {dest_train.stat().st_size / (1024*1024):.2f} MB")
-    else:
-        print(f"[9/10] HotpotQA train already present: {dest_train.stat().st_size / (1024*1024):.2f} MB")
+    for shard in ("train-00000-of-00002.parquet", "train-00001-of-00002.parquet"):
+        dest_train = hp_dir / shard
+        if not dest_train.exists():
+            print(f"[9/10] Downloading HotpotQA Multi-Hop {shard} (hotpotqa/hotpot_qa)...")
+            _hf_download_with_retry("hotpotqa/hotpot_qa", f"distractor/{shard}", dest_train)
+            print(f"       HotpotQA train saved: {dest_train.stat().st_size / (1024*1024):.2f} MB")
+        else:
+            print(f"[9/10] HotpotQA train already present: {shard} ({dest_train.stat().st_size / (1024*1024):.2f} MB)")
 
     dest_val = hp_dir / "validation.parquet"
     if not dest_val.exists():
         print("       Downloading HotpotQA Multi-Hop validation (hotpotqa/hotpot_qa)...")
-        src = hf_hub_download(repo_id="hotpotqa/hotpot_qa", filename="distractor/validation-00000-of-00001.parquet", repo_type="dataset", token=HF_TOKEN)
-        shutil.copyfile(src, dest_val)
+        _hf_download_with_retry("hotpotqa/hotpot_qa", "distractor/validation-00000-of-00001.parquet", dest_val)
         print(f"       HotpotQA validation saved: {dest_val.stat().st_size / (1024*1024):.2f} MB")
     else:
         print(f"       HotpotQA validation already present: {dest_val.stat().st_size / (1024*1024):.2f} MB")
@@ -219,8 +248,10 @@ def download_qasrl():
         print("[10/10] QA-SRL 2020 already present.")
 
 
-def download_ud(download_archive: bool = False):
-    ud_dest = BASE_DIR / "ud-treebanks-v2.18.tgz"
+def download_ud(download_archive: bool = True):
+    ud_dest = DATA_DIR / "ud-treebanks-v2.18.tgz"
+    if not ud_dest.exists() and (BASE_DIR / "ud-treebanks-v2.18.tgz").exists():
+        ud_dest = BASE_DIR / "ud-treebanks-v2.18.tgz"
     if not ud_dest.exists():
         # Check for any existing ud-treebanks archive
         found = list(BASE_DIR.glob("ud-treebanks-*.tgz"))
@@ -240,7 +271,7 @@ def download_ud(download_archive: bool = False):
         print(f"[Bonus] UD Archive already present: {ud_dest.name}")
 
 
-def download_all(with_ud: bool = False):
+def download_all(with_ud: bool = True):
     print("=======================================================")
     print("  AR.I.S Unified Master Dataset Downloader")
     print("  Hugging Face Authentication:", "Active (Higher Rate Limits)" if HF_TOKEN else "Unauthenticated")
@@ -264,8 +295,13 @@ def download_all(with_ud: bool = False):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="AR.I.S Master Dataset Downloader")
-    parser.add_argument("--with-ud", action="store_true", help="Also download the 550MB Universal Dependencies Treebank archive")
+    parser.add_argument("--data-dir", type=str, default=None, help="Target data directory (e.g. /kaggle/temp/aris_data)")
+    parser.add_argument("--no-ud", action="store_true", help="Skip downloading the 550MB Universal Dependencies archive")
+    parser.add_argument("--with-ud", action="store_true", help="Include Universal Dependencies archive (default)")
     parser.add_argument("--with", dest="with_feature", type=str, default=None, help="Include optional datasets like 'ud'")
     args = parser.parse_args()
-    with_ud = args.with_ud or (args.with_feature is not None and args.with_feature.lower() == "ud")
+    if args.data_dir:
+        DATA_DIR = Path(args.data_dir)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with_ud = not args.no_ud
     download_all(with_ud=with_ud)

@@ -13,6 +13,7 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 
 ### [C]
 - [Cloud Auto-Backup & Google Drive Protocol](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/C/CLOUD_TRAINING_AND_BACKUP_PROTOCOL.md) — Automatic checkpoint mirroring and restoration substrate preventing data loss across Google Colab session disconnects.
+- [Codebase Consolidation & Gen 12 Structural Invariant Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/C/CODEBASE_CONSOLIDATION_AND_GEN12_STRUCTURAL_ALIGNMENT.md) — Purge of 1,347 dead legacy lines, elimination of surface character guards in deliberation, pure inductive binding regularizer, and architectural alignment from Gen 3 bootloader to Gen 12 continuous self-evolution.
 - [Coding Knowledge & Test-Driven Substrate](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/C/CODING_KNOWLEDGE_SUBSTRATE.md) — Grade 1 foundational programming, AST syntax induction, and unit test assertions via Google Research MBPP.
 - [Curriculum & Training Protocols](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/C/CURRICULUM_AND_TRAINING_PROTOCOLS.md) — 5-stage developmental curriculum, gradient accumulation cool-training protocol, and cumulative plasticity directives.
 
@@ -29,6 +30,9 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 ### [G]
 - [Generational Evolutionary Roadmap (Gen 1 to Gen 12)](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/G/GENERATIONAL_EVOLUTION_ROADMAP.md) — 12-stage evolutionary staircase from Gen 1 stability and Gen 3 tool selection to Gen 7 multimodal perception and Gen 12 permission-based self-evolution (J.A.R.V.I.S).
 - [Graph RAG Memory](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/G/GRAPH_RAG.md) — Hybrid neuro-symbolic knowledge graph pairing dense vector similarity with indexed multi-hop relational path traversal and Reciprocal Rank Fusion (RRF).
+
+### [I]
+- [Induction Circuits & Relational Mechanism Audit](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/I/INDUCTION_CIRCUITS_AND_RELATIONAL_MECHANISMS.md) — Mechanistic interpretability audit of Gen 3 weights at Step 5,000: random-repeat loss drop, per-head induction/previous-token scores, causal mask invariance, and semantic role inversion analysis.
 
 ### [K]
 - [Kaggle Cloud GPU Training Guide](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/K/KAGGLE_CLOUD_TRAINING_GUIDE.md) — 30 hours/week free GPU setup, notebook execution cells, and 1-click trained model checkpoint download.
@@ -49,6 +53,7 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 
 ### [R]
 - [Reasoning Pipeline](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/R/REASONING_PIPELINE.md) — Multi-hop evidence extraction and word-level causal attribution pipeline using neural latent thought tokens.
+- [Resumption Protocol & Synthetic Induction Curriculum](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/R/RESUMPTION_AND_SYNTHETIC_INDUCTION_CURRICULUM.md) — 3% randomized in-context synthetic stream (exact copy, key-value binding, entity-attribute), explicit 15× token budget accounting, and guaranteed milestone checkpoint saving.
 
 ### [S]
 - [Scaling & Parameter Progression Roadmap](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/S/SCALING_ROADMAP.md) — 3-month laptop pretraining roadmap following a strict 2x parameter doubling staircase (11.5M -> 23M -> 46M -> 92M).
@@ -56,6 +61,7 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 ### [T]
 - [Ten-X (10×) Chinchilla Scaling Protocol & High-Density QA Ingestion](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TEN_X_CHINCHILLA_SCALING_PROTOCOL.md) — 10× parameter budget training run (267.5M tokens, 21,768 steps) with OpenHermes & NuminaMath CoT integration on Tesla T4 GPU.
 - [Tokenizer V3 & Gen 3 Architecture (1,024 Context Window)](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TOKENIZER_V3_AND_GEN3_CONFIGURATION.md) — 16,384 vocabulary size, native tool-calling tokens (<|tool_call|>, <|tool_response|>), digits splitting, and 63.6M parameter model configuration with 1,024-token active context.
+- [Triad Verification Roles](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TRIAD_VERIFICATION_ROLES.md) — Three-role independent verification, adversarial worst-case stress-testing, and line-by-line code audit protocol (`fact-checker`, `red-team-hacker`, `code-auditor`).
 
 ### [U]
 - [Unified CLI & Cognitive Runtime Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/U/UNIFIED_CLI_AND_RUNTIME_ARCHITECTURE.md) — Single production entrypoint (run.py) unifying manifest-driven training, Gen 3 rungs, repetition-penalized KV cache chat, and clean held-out evaluation.

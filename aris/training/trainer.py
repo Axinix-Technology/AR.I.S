@@ -15,10 +15,12 @@ import os
 import sys
 import math
 import time
+import queue
 import shutil
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
-from dataclasses import asdict
+from dataclasses import dataclass, asdict
 
 import torch
 import torch.nn as nn
@@ -28,7 +30,201 @@ from ..config import BASE_DIR, DATA_DIR, MODELS_DIR
 from ..configs.model_config import ArisConfig
 from ..models.aris_lm import ArisLM
 from ..tokenizer.bpe_tokenizer import ArisTokenizer
-from ..data.pipeline_v2 import ArisDataPipelineV2
+from ..data.pipeline_v2 import ArisDataPipelineV2, build_or_load_13gram_hashes
+
+
+def _make_grad_scaler(enabled: bool):
+    """Creates a GradScaler compatible with both PyTorch >=2.3 and 2.0-2.2."""
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        try:
+            return torch.amp.GradScaler("cuda", enabled=enabled)
+        except TypeError:
+            return torch.amp.GradScaler(enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def _amp_autocast(device_type: str, dtype: torch.dtype, enabled: bool):
+    """Creates an autocast context compatible with both PyTorch >=2.3 and 2.0-2.2."""
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        try:
+            return torch.amp.autocast(device_type=device_type, dtype=dtype, enabled=enabled)
+        except TypeError:
+            pass
+    return torch.cuda.amp.autocast(dtype=dtype, enabled=enabled)
+
+
+def _atomic_torch_save(payload: Dict[str, Any], target_path: Path) -> None:
+    """Writes checkpoint atomically via .pt.tmp + fsync + os.replace to prevent corruption on disconnect."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+    with open(tmp_path, "wb") as f:
+        torch.save(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, target_path)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    """Copies a file atomically to backup destination."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.with_name(f"{dst.name}.tmp")
+    shutil.copy2(src, tmp_dst)
+    os.replace(tmp_dst, dst)
+
+
+def _build_optimizer_param_groups(model: nn.Module, weight_decay: float = 0.1) -> List[Dict[str, Any]]:
+    """Applies weight decay only to 2D+ weight matrices, excluding 1D norm gains and biases."""
+    decay_params = []
+    no_decay_params = []
+    for _, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim < 2:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    return [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+
+
+class _AsyncStepPrefetcher:
+    """
+    Overlaps CPU tokenization/packing/padding with GPU forward/backward using a bounded
+    background queue, while capturing exact `pipeline.get_state()` at save boundaries.
+    """
+
+    def __init__(
+        self,
+        pipeline: ArisDataPipelineV2,
+        start_step: int,
+        total_steps: int,
+        batch_size: int,
+        accum_steps: int,
+        pad_id: int,
+        max_seq_len: int,
+        save_every: int,
+        pin_memory: bool = False,
+        queue_size: int = 3,
+    ):
+        self.pipeline = pipeline
+        self.start_step = start_step
+        self.total_steps = total_steps
+        self.batch_size = batch_size
+        self.accum_steps = accum_steps
+        self.pad_id = pad_id
+        self.max_seq_len = max_seq_len
+        self.save_every = save_every
+        self.pin_memory = pin_memory
+        self._queue: queue.Queue = queue.Queue(maxsize=queue_size)
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            data_iter = iter(self.pipeline)
+            for step in range(self.start_step, self.total_steps):
+                if self._stop_event.is_set():
+                    return
+                micro_batches = []
+                step_non_pad = 0
+                for _ in range(self.accum_steps):
+                    padded_inputs = []
+                    padded_targets = []
+                    for _ in range(self.batch_size):
+                        try:
+                            inp_t, tgt_t = next(data_iter)
+                        except StopIteration:
+                            data_iter = iter(self.pipeline)
+                            inp_t, tgt_t = next(data_iter)
+                        cur_len = len(inp_t)
+                        step_non_pad += min(cur_len, self.max_seq_len)
+                        if cur_len < self.max_seq_len:
+                            pad_len = self.max_seq_len - cur_len
+                            p_inp = torch.cat([inp_t, torch.full((pad_len,), self.pad_id, dtype=torch.long)])
+                            p_tgt = torch.cat([tgt_t, torch.full((pad_len,), -100, dtype=torch.long)])
+                        else:
+                            p_inp = inp_t[: self.max_seq_len]
+                            p_tgt = tgt_t[: self.max_seq_len]
+                        padded_inputs.append(p_inp)
+                        padded_targets.append(p_tgt)
+
+                    x_cpu = torch.stack(padded_inputs)
+                    y_cpu = torch.stack(padded_targets)
+                    if self.pin_memory:
+                        x_cpu = x_cpu.pin_memory()
+                        y_cpu = y_cpu.pin_memory()
+                    micro_batches.append((x_cpu, y_cpu))
+
+                is_save_step = ((step + 1) % self.save_every == 0) or ((step + 1) == self.total_steps)
+                p_state = self.pipeline.get_state() if is_save_step else None
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put((step, micro_batches, step_non_pad, p_state), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+            self._queue.put(None)
+        except BaseException as exc:
+            self._queue.put(exc)
+
+    def next_step(self):
+        item = self._queue.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+@dataclass
+class LrScheduleBudgetConfig:
+    param_count: int
+    budget_mult: float
+    target_token_budget: int
+    tokens_per_step: int
+    total_steps: int
+    warmup_steps: int
+    max_lr: float
+    min_lr: float
+    tokens_per_param: float
+    resumed_step: int = 0
+    resumed_tokens: int = 0
+
+    def print_launch_banner(self):
+        progress_pct = (self.resumed_tokens / max(1, self.target_token_budget)) * 100.0
+        remaining_steps = max(0, self.total_steps - self.resumed_step)
+        remaining_tokens = max(0, self.target_token_budget - self.resumed_tokens)
+        print("=" * 105)
+        print("AR.I.S EXPLICIT LR & TOKEN BUDGET CONFIGURATION")
+        print("=" * 105)
+        print(f"Model Parameter Count:       {self.param_count:,} parameters")
+        chinchilla_ratio = self.tokens_per_param / 20.0
+        print(f"Tokens Per Parameter:        {int(self.tokens_per_param)} tokens/param ({chinchilla_ratio:.2f}x of the ~20 tokens/param Chinchilla rule)")
+        print(f"Total Target Token Budget:   {self.target_token_budget:,} tokens")
+        print(f"Batch Size Geometry:         {self.tokens_per_step:,} tokens/step")
+        print(f"Total Optimizer Steps:       {self.total_steps:,} steps")
+        print(f"LR Warmup Schedule:          {self.warmup_steps:,} steps warmup -> Cosine decay to min_lr {self.min_lr:.2e} (Peak: {self.max_lr:.2e})")
+        if self.resumed_step > 0:
+            print(f"Resumption State:            Step {self.resumed_step:,} / {self.total_steps:,} ({self.resumed_tokens:,} tokens done | {progress_pct:.2f}%)")
+            print(f"Remaining Steps to Goal:     {remaining_steps:,} steps ({remaining_tokens:,} tokens | {100.0 - progress_pct:.2f}%)")
+        else:
+            print(f"Resumption State:            Fresh start (0 tokens done | 0.0%)")
+        print("-" * 105)
+        print("[BUDGET NOTICE FOR USER DECISION]:")
+        print(f"  The active schedule is configured for {self.budget_mult:.1f}x budget ({self.total_steps:,} steps, {self.target_token_budget:,} tokens).")
+        print("  Existing budget remains active and uncompressed unless explicitly altered via --budget-mult or --steps.")
+        print("=" * 105)
 
 
 def get_cosine_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float) -> float:
@@ -93,9 +289,17 @@ class ArisTrainer:
         resume_from: Optional[str] = None,
         resume: bool = True,
         backup_dir: Optional[Path] = None,
+        milestone_steps: Optional[List[int]] = None,
+        data_dir: Optional[Path] = None,
+        strict_manifest: bool = True,
+        decontaminate_13gram: bool = True,
+        epoch_caps: Optional[Dict[str, int]] = None,
+        allow_batch_change: bool = False,
+        pretrain: bool = False,
     ) -> Path:
         """
-        Executes the proven clean training pipeline across all corpora with AMP bfloat16.
+        Executes the proven clean training pipeline across all corpora with AMP bfloat16/float16,
+        atomic checkpointing, O(1) cursor resumption, paced epoch caps, and 13-gram decontamination.
         """
         cls._set_windows_sleep_state(True)
         try:
@@ -114,9 +318,13 @@ class ArisTrainer:
                 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
                 print(f"GPU Hardware:        {gpu_name} ({vram_gb:.2f} GB VRAM)")
 
-            # 2. Load Frozen Tokenizer (V3 for Gen 3/Medium if present, otherwise V2)
-            if rung.lower() in ("medium", "gen3") and (MODELS_DIR / "aris_bpe_tokenizer_v3.json").exists():
+            # 2. Load Frozen Tokenizer (V3 required for Gen 3/Medium; V2 for Small/Pico)
+            if rung.lower() in ("medium", "gen3"):
                 tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
+                if not tok_path.exists():
+                    raise FileNotFoundError(
+                        f"Gen 3 / Medium requires V3 tokenizer at {tok_path} (refusing silent fallback to V2)."
+                    )
             elif (MODELS_DIR / "aris_bpe_tokenizer_v2.json").exists():
                 tok_path = MODELS_DIR / "aris_bpe_tokenizer_v2.json"
             else:
@@ -136,42 +344,70 @@ class ArisTrainer:
             tokens_per_step = batch_size * cfg.max_seq_len * accum_steps
             b_mult = 1.0 if pilot else budget_mult
             target_token_budget = int(param_count * b_mult)
-            mode_label = f"Pilot Run ({target_token_budget:,} tokens)" if pilot else f"{b_mult:.1f}x Chinchilla Scaling Run ({target_token_budget:,} tokens)"
 
             if total_steps is None:
                 total_steps = math.ceil(target_token_budget / tokens_per_step)
 
-            print(f"Training Mode:       {mode_label} -> {total_steps:,} total optimizer steps")
-            print(f"Tokens Per Step:     {tokens_per_step:,} (Batch: {batch_size}, SeqLen: {cfg.max_seq_len}, Accum: {accum_steps})")
-            print(f"Max Learning Rate:   {lr:.2e} (Warmup: {warmup_steps} steps, Cosine Decay to {min_lr:.2e})")
-            print("-" * 105)
+            budget_cfg = LrScheduleBudgetConfig(
+                param_count=param_count,
+                budget_mult=b_mult,
+                target_token_budget=target_token_budget,
+                tokens_per_step=tokens_per_step,
+                total_steps=total_steps,
+                warmup_steps=warmup_steps,
+                max_lr=lr,
+                min_lr=min_lr,
+                tokens_per_param=b_mult,
+            )
 
-            # 5. Initialize Model & Optimizer
+            # 5. Initialize Model & Optimizer (exclude 1D norms/biases from weight decay)
             model = ArisLM(cfg).to(device)
-            optimizer = AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
+            param_groups = _build_optimizer_param_groups(model, weight_decay=0.1)
+            optimizer = AdamW(param_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
 
-            # 6. Initialize Data Pipeline V2
-            print("Initializing Data Pipeline V2 across manifest-approved corpora...")
+            # 6. Initialize Data Pipeline V2 (paced epoch caps + 13-gram decontamination)
+            resolved_data_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("ARIS_DATA_DIR", BASE_DIR))
+            effective_epoch_caps = epoch_caps if epoch_caps is not None else {"mbpp": 3, "gsm8k": 3, "dolly": 3}
+            held_out_13grams = (
+                build_or_load_13gram_hashes(data_dir=resolved_data_dir, cache_dir=MODELS_DIR)
+                if decontaminate_13gram
+                else set()
+            )
+            print(
+                f"Initializing Data Pipeline V2 (mode={'PRETRAIN' if pretrain else 'SFT'}, "
+                f"data_dir={resolved_data_dir}, "
+                f"decontam_13gram={decontaminate_13gram} [{len(held_out_13grams):,} hashes], "
+                f"epoch_caps={effective_epoch_caps})..."
+            )
             pipeline = ArisDataPipelineV2(
                 tokenizer=tokenizer,
                 max_seq_len=cfg.max_seq_len,
+                decontaminate_13gram=decontaminate_13gram,
+                held_out_13grams=held_out_13grams,
+                epoch_caps=effective_epoch_caps,
                 seed=42,
+                data_dir=resolved_data_dir,
+                strict_manifest=strict_manifest,
+                total_target_sequences=total_steps * batch_size * accum_steps,
+                pretrain_mode=pretrain,
             )
-            data_iter = iter(pipeline)
 
             # 7. Checkpoint Resolution
             if checkpoint_name is None:
+                mode_tag = "_pretrain" if pretrain else ""
                 if pilot:
-                    ckpt_name = f"aris_lm_clean_{rung}_pilot.pt"
+                    ckpt_name = f"aris_lm_clean_{rung}{mode_tag}_pilot.pt"
                 else:
                     mult_str = f"{int(b_mult)}" if b_mult.is_integer() else f"{b_mult}"
-                    ckpt_name = f"aris_lm_clean_{rung}_{mult_str}x.pt"
+                    ckpt_name = f"aris_lm_clean_{rung}{mode_tag}_{mult_str}x.pt"
             else:
                 ckpt_name = checkpoint_name
 
             ckpt_path = MODELS_DIR / ckpt_name
             start_step = 0
             tokens_trained = 0
+            non_pad_tokens_trained = 0
+            loaded_scaler_state = None
 
             load_source = None
             if resume_from:
@@ -189,14 +425,44 @@ class ArisTrainer:
             if load_source and load_source.exists():
                 print(f"Resuming clean training from {load_source}...")
                 ckpt = torch.load(load_source, map_location=device, weights_only=False)
+                ckpt_cfg = ckpt.get("config", {})
+                for key in ("vocab_size", "max_seq_len", "embed_dim", "num_layers"):
+                    if key in ckpt_cfg and ckpt_cfg[key] != getattr(cfg, key):
+                        raise ValueError(
+                            f"Checkpoint config mismatch on '{key}': checkpoint has {ckpt_cfg[key]}, "
+                            f"current run has {getattr(cfg, key)}."
+                        )
+
+                ckpt_pretrain = ckpt.get("pretrain_mode")
+                if ckpt_pretrain is not None and ckpt_pretrain != pretrain:
+                    print(
+                        f"  [Mode Transition] Loading checkpoint from pretrain_mode={ckpt_pretrain} "
+                        f"into pretrain_mode={pretrain}."
+                    )
+                ckpt_tps = ckpt.get("tokens_per_step")
+                if ckpt_tps is not None and ckpt_tps != tokens_per_step:
+                    if not allow_batch_change:
+                        raise ValueError(
+                            f"Checkpoint tokens_per_step={ckpt_tps} differs from current {tokens_per_step}. "
+                            "Pass allow_batch_change=True / --allow-batch-change to rescale remaining steps."
+                        )
+                    prev_tokens = ckpt.get("tokens_trained", ckpt.get("step", 0) * ckpt_tps)
+                    remaining_tokens = max(0, target_token_budget - prev_tokens)
+                    total_steps = ckpt.get("step", 0) + math.ceil(remaining_tokens / tokens_per_step)
+                    budget_cfg.total_steps = total_steps
+                    pipeline.total_target_sequences = total_steps * batch_size * accum_steps
+
                 model.load_state_dict(ckpt["model_state_dict"])
                 if "optimizer_state_dict" in ckpt:
                     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                loaded_scaler_state = ckpt.get("scaler_state_dict")
                 start_step = ckpt.get("step", 0)
                 tokens_trained = ckpt.get("tokens_trained", start_step * tokens_per_step)
+                non_pad_tokens_trained = ckpt.get("non_pad_tokens_trained", 0)
+                budget_cfg.resumed_step = start_step
+                budget_cfg.resumed_tokens = tokens_trained
                 if "pipeline_state" in ckpt:
                     pipeline.set_state(ckpt["pipeline_state"])
-                    data_iter = iter(pipeline)
                 if "rng_state" in ckpt:
                     try:
                         g_rng = ckpt["rng_state"]
@@ -205,14 +471,22 @@ class ArisTrainer:
                         torch.set_rng_state(g_rng)
                     except Exception:
                         pass
-                print(f"  Resumed at Step {start_step:,} ({tokens_trained:,} tokens already completed)")
+                print(
+                    f"  Resumed at Step {start_step:,} "
+                    f"({tokens_trained:,} budget tokens / {non_pad_tokens_trained:,} non-pad tokens)"
+                )
                 if load_source != ckpt_path:
                     print(f"  Target Save Checkpoint: {ckpt_path.name}")
+
+            # Print Explicit LR & Token Budget Launch Banner
+            budget_cfg.print_launch_banner()
 
             # 8. Mixed Precision Scaler
             amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
             use_amp = (device.type == "cuda")
-            scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+            scaler = _make_grad_scaler(enabled=(use_amp and amp_dtype == torch.float16))
+            if loaded_scaler_state is not None and scaler.is_enabled():
+                scaler.load_state_dict(loaded_scaler_state)
 
             print(f"Precision:           {'AMP ' + str(amp_dtype) if use_amp else 'Float32 FP32'}")
             print("=" * 105)
@@ -226,117 +500,139 @@ class ArisTrainer:
             step_window_tokens = 0
             step_window_start = time.time()
 
-            for step in range(start_step, total_steps):
-                curr_lr = get_cosine_lr(step, warmup_steps, total_steps, lr, min_lr)
-                for param_group in optimizer.param_groups:
-                    param_group["lr"] = curr_lr
+            pad_id = getattr(cfg, "pad_token_id", 0)
+            prefetcher = _AsyncStepPrefetcher(
+                pipeline=pipeline,
+                start_step=start_step,
+                total_steps=total_steps,
+                batch_size=batch_size,
+                accum_steps=accum_steps,
+                pad_id=pad_id,
+                max_seq_len=cfg.max_seq_len,
+                save_every=save_every,
+                pin_memory=(device.type == "cuda"),
+            )
 
-                accum_loss = 0.0
+            try:
+                for step in range(start_step, total_steps):
+                    curr_lr = get_cosine_lr(step, warmup_steps, total_steps, lr, min_lr)
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = curr_lr
 
-                for micro_step in range(accum_steps):
-                    batch_inputs = []
-                    batch_targets = []
-                    for _ in range(batch_size):
-                        try:
-                            inp, tgt = next(data_iter)
-                        except StopIteration:
-                            data_iter = iter(pipeline)
-                            inp, tgt = next(data_iter)
-                        batch_inputs.append(inp)
-                        batch_targets.append(tgt)
+                    prefetched = prefetcher.next_step()
+                    if prefetched is None:
+                        break
+                    _, micro_batches, step_non_pad, step_pipeline_state = prefetched
 
-                    padded_inputs = []
-                    padded_targets = []
-                    pad_id = getattr(cfg, "pad_token_id", 0)
-                    target_seq_len = cfg.max_seq_len
+                    accum_loss = 0.0
+                    non_finite_micro = False
 
-                    for inp_t, tgt_t in zip(batch_inputs, batch_targets):
-                        cur_len = len(inp_t)
-                        if cur_len < target_seq_len:
-                            pad_len = target_seq_len - cur_len
-                            p_inp = torch.cat([inp_t, torch.full((pad_len,), pad_id, dtype=torch.long)])
-                            p_tgt = torch.cat([tgt_t, torch.full((pad_len,), -100, dtype=torch.long)])
+                    for micro_step, (x_cpu, y_cpu) in enumerate(micro_batches):
+                        x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
+                        y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
+
+                        with _amp_autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                            _, loss, _ = model(x, targets=y)
+                            loss = loss / accum_steps
+
+                        if not torch.isfinite(loss):
+                            non_finite_micro = True
+                            optimizer.zero_grad(set_to_none=True)
+                            print(f"  [NaN/Inf Guard] Non-finite loss detected at step {step + 1}, micro_step {micro_step}. Skipping entire optimizer step.")
+                            break
+
+                        if use_amp and amp_dtype == torch.float16:
+                            scaler.scale(loss).backward()
                         else:
-                            p_inp = inp_t[:target_seq_len]
-                            p_tgt = tgt_t[:target_seq_len]
-                        padded_inputs.append(p_inp)
-                        padded_targets.append(p_tgt)
+                            loss.backward()
 
-                    x = torch.stack(padded_inputs).to(device)
-                    y = torch.stack(padded_targets).to(device)
+                        accum_loss += loss.item()
+                        step_window_tokens += int((y != -100).sum().item())
 
-                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        _, loss, _ = model(x, targets=y)
-                        loss = loss / accum_steps
+                    if non_finite_micro or not math.isfinite(accum_loss):
+                        optimizer.zero_grad(set_to_none=True)
+                        if use_amp and amp_dtype == torch.float16:
+                            scaler.update()
+                        continue
+
+                    tokens_trained += tokens_per_step
+                    non_pad_tokens_trained += step_non_pad
 
                     if use_amp and amp_dtype == torch.float16:
-                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
                     else:
-                        loss.backward()
+                        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+                        optimizer.step()
 
-                    accum_loss += loss.item()
-                    step_window_tokens += int((y != -100).sum().item())
+                    optimizer.zero_grad(set_to_none=True)
 
-                tokens_trained += tokens_per_step
+                    if (step + 1) % log_every == 0 or (step + 1) == total_steps:
+                        now = time.time()
+                        elapsed_window = now - step_window_start
+                        tok_per_sec = (step_window_tokens / elapsed_window) if elapsed_window > 0 else 0.0
+                        pct_done = ((step + 1) / total_steps) * 100.0
+                        remaining_steps = total_steps - (step + 1)
+                        eta_sec = (remaining_steps * tokens_per_step / tok_per_sec) if tok_per_sec > 0 else 0
+                        eta_str = f"{int(eta_sec // 60)}m {int(eta_sec % 60):02d}s"
 
-                if use_amp and amp_dtype == torch.float16:
-                    scaler.unscale_(optimizer)
-                    grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-                    optimizer.step()
+                        print(
+                            f"{step + 1:8,d} | {accum_loss:8.4f} | {curr_lr:10.2e} | {float(grad_norm):9.4f} | "
+                            f"{tok_per_sec:10.1f} tok/s | {tokens_trained:14,d} | {pct_done:8.1f}% | {eta_str:10}"
+                        )
+                        step_window_tokens = 0
+                        step_window_start = time.time()
 
-                optimizer.zero_grad()
+                    # Checkpointing (atomic write + exact step_pipeline_state + GradScaler + weight-only milestones)
+                    if (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                        checkpoint_payload = {
+                            "step": step + 1,
+                            "tokens_trained": tokens_trained,
+                            "non_pad_tokens_trained": non_pad_tokens_trained,
+                            "tokens_per_step": tokens_per_step,
+                            "budget_mult": b_mult,
+                            "pretrain_mode": pretrain,
+                            "loss": accum_loss,
+                            "config": cfg.__dict__,
+                            "model_config": cfg.__dict__,
+                            "model_state_dict": model.state_dict(),
+                            "optimizer_state_dict": optimizer.state_dict(),
+                            "pipeline_state": step_pipeline_state if step_pipeline_state is not None else pipeline.get_state(),
+                            "rng_state": torch.get_rng_state(),
+                        }
+                        if scaler.is_enabled():
+                            checkpoint_payload["scaler_state_dict"] = scaler.state_dict()
+                        _atomic_torch_save(checkpoint_payload, ckpt_path)
+                        print(f"  [Checkpoint Saved] -> {ckpt_path.name} (Step {step + 1:,}, Loss {accum_loss:.4f})")
 
-                if (step + 1) % log_every == 0 or (step + 1) == total_steps:
-                    now = time.time()
-                    elapsed_window = now - step_window_start
-                    tok_per_sec = (step_window_tokens / elapsed_window) if elapsed_window > 0 else 0.0
-                    pct_done = ((step + 1) / total_steps) * 100.0
-                    remaining_steps = total_steps - (step + 1)
-                    eta_sec = (remaining_steps * tokens_per_step / tok_per_sec) if tok_per_sec > 0 else 0
-                    eta_str = f"{int(eta_sec // 60)}m {int(eta_sec % 60):02d}s"
+                        milestone_targets = set(milestone_steps) if milestone_steps else {7500, 10000, 15000, 20000}
+                        if (step + 1) in milestone_targets or (step + 1) % 2500 == 0 or (step + 1) == total_steps:
+                            milestone_path = ckpt_path.with_name(f"{ckpt_path.stem}_step_{step + 1}{ckpt_path.suffix}")
+                            milestone_payload = {
+                                "step": step + 1,
+                                "tokens_trained": tokens_trained,
+                                "non_pad_tokens_trained": non_pad_tokens_trained,
+                                "tokens_per_step": tokens_per_step,
+                                "budget_mult": b_mult,
+                                "loss": accum_loss,
+                                "config": cfg.__dict__,
+                                "model_config": cfg.__dict__,
+                                "model_state_dict": model.state_dict(),
+                            }
+                            _atomic_torch_save(milestone_payload, milestone_path)
+                            print(f"  [Milestone Checkpoint Archived] -> {milestone_path.name}")
 
-                    print(
-                        f"{step + 1:8,d} | {accum_loss:8.4f} | {curr_lr:10.2e} | {float(grad_norm):9.4f} | "
-                        f"{tok_per_sec:10.1f} tok/s | {tokens_trained:14,d} | {pct_done:8.1f}% | {eta_str:10}"
-                    )
-                    step_window_tokens = 0
-                    step_window_start = time.time()
-
-                # Checkpointing
-                if (step + 1) % save_every == 0 or (step + 1) == total_steps:
-                    checkpoint_payload = {
-                        "step": step + 1,
-                        "tokens_trained": tokens_trained,
-                        "loss": accum_loss,
-                        "config": cfg.__dict__,
-                        "model_config": cfg.__dict__,
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "pipeline_state": pipeline.get_state(),
-                        "rng_state": torch.get_rng_state(),
-                    }
-                    torch.save(checkpoint_payload, ckpt_path)
-                    print(f"  [Checkpoint Saved] -> {ckpt_path.name} (Step {step + 1:,}, Loss {accum_loss:.4f})")
-
-                    # Milestone Archiving (every 2,500 steps)
-                    if (step + 1) % 2500 == 0 or (step + 1) == total_steps:
-                        milestone_path = ckpt_path.with_name(f"{ckpt_path.stem}_step_{step + 1}{ckpt_path.suffix}")
-                        torch.save(checkpoint_payload, milestone_path)
-                        print(f"  [Milestone Checkpoint Archived] -> {milestone_path.name}")
-
-                    # Mirror to Google Drive if backup_dir provided
-                    if backup_dir:
-                        try:
-                            backup_dir.mkdir(parents=True, exist_ok=True)
-                            dest = backup_dir / ckpt_path.name
-                            shutil.copy2(ckpt_path, dest)
-                            print(f"  --> [Cloud Auto-Backup] Mirrored to Google Drive: {dest}")
-                        except Exception as e:
-                            print(f"  --> [Cloud Auto-Backup Warning] Could not mirror to {backup_dir}: {e}")
+                        if backup_dir:
+                            try:
+                                dest = backup_dir / ckpt_path.name
+                                _atomic_copy(ckpt_path, dest)
+                                print(f"  --> [Cloud Auto-Backup] Mirrored to: {dest}")
+                            except Exception as e:
+                                print(f"  --> [Cloud Auto-Backup Warning] Could not mirror to {backup_dir}: {e}")
+            finally:
+                prefetcher.stop()
 
             total_time = time.time() - t_start
             print("-" * 105)

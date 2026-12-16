@@ -58,18 +58,18 @@ class AutonomousDeliberationEngine:
         """
         history = list(history) if history else []
 
-        # 1 & 2. Self-directed retrieval from internal Graph RAG
+        # 1 & 2. Self-directed retrieval from internal Graph RAG & epistemic gap check
         memory_context = self.retriever.build_context_narrative(user_input, top_k=3)
+        knowledge_gaps = self.governor.analyze_knowledge_gaps(max_gaps=5)
 
-        augmented_user_input = user_input
+        # 3. Construct ChatML prompt without distorting user_input into HotpotQA format
+        active_turns = list(history)
         if memory_context:
-            augmented_user_input = (
-                f"Background Information:\n{memory_context}\n"
-                f"Question: {user_input}"
-            )
-
-        # 3. Construct ChatML prompt
-        active_turns = history + [{"role": "user", "content": augmented_user_input}]
+            active_turns.append({
+                "role": "system",
+                "content": f"Relevant Memory Context:\n{memory_context}",
+            })
+        active_turns.append({"role": "user", "content": user_input})
         prompt_ids = self.tokenizer.encode_chat(active_turns, add_generation_prompt=True)
         input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
 
@@ -94,19 +94,14 @@ class AutonomousDeliberationEngine:
         response_text = raw_response
 
         if "<|thought|>" in raw_with_tokens:
-            parts = raw_with_tokens.split("<|thought|>", 1)
-            thought_body = parts[1].split("<|im_end|>", 1)[0]
-            if "Answer:" in thought_body:
-                t_part, a_part = thought_body.split("Answer:", 1)
+            after_thought = raw_with_tokens.split("<|thought|>", 1)[1]
+            if "<|im_end|>" in after_thought:
+                t_part, post_thought = after_thought.split("<|im_end|>", 1)
                 thought = t_part.strip()
-                response_text = a_part.strip()
+                if post_thought.strip():
+                    response_text = post_thought.strip()
             else:
-                thought = thought_body.strip()
-                response_text = thought_body.strip()
-        elif "Answer:" in raw_response:
-            parts = raw_response.split("Answer:", 1)
-            thought = parts[0].strip()
-            response_text = parts[1].strip()
+                thought = after_thought.strip()
 
         # Clean any leaked special tokens from response text
         for tok in ["<|im_start|>", "<|im_end|>", "<|thought|>", "<|pad|>"]:
@@ -120,41 +115,77 @@ class AutonomousDeliberationEngine:
             "thought": thought,
             "raw_output": raw_response,
             "memory_context": memory_context,
+            "knowledge_gaps": knowledge_gaps,
         }
 
-    def consolidate_knowledge(self, user_text: str, assistant_text: str):
+    def consolidate_knowledge(
+        self,
+        user_text: str,
+        assistant_text: str,
+        candidate_entities: Optional[List[str]] = None,
+    ):
         """
         Stores salient entities into the knowledge graph under Epistemic Authority gating.
+        All candidate evaluations are arbitrated by the Epistemic Governor and dense embeddings,
+        strictly avoiding surface character checks, punctuation slicing, or hardcoded stopword guards.
         """
-        words = user_text.split()
-        for w in words:
-            clean_w = w.strip(".,!?:;\"'()[]{}")
-            if clean_w and clean_w[0].isupper() and len(clean_w) > 2 and clean_w.lower() not in ("what", "where", "when", "which", "how", "why", "who", "the", "this", "that"):
-                ent_id = clean_w.lower()
-                
-                # Check Epistemic Governor authority
-                gov_eval = self.governor.evaluate_candidate_memory(clean_w, description=user_text)
-                perm = self.governor.check_action_permission("memory_write", {"confidence": gov_eval["confidence"]})
-                
-                if not perm.get("allowed", False):
-                    continue
+        candidates: List[str] = []
+        if candidate_entities is not None:
+            candidates = [c for c in candidate_entities if c]
+        else:
+            # Extract whole lexical concepts (not fragmented BPE subwords); EpistemicGovernor arbitrates salience
+            candidates = [w for w in re.findall(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*", user_text) if len(w) >= 3]
 
-                existing = self.retriever.graph_store.get_entity(ent_id)
-                if not existing:
-                    emb = self.retriever.encode_text(clean_w)
-                    node = EntityNode(
-                        id=ent_id,
-                        name=clean_w,
-                        entity_type=gov_eval["status"],
-                        description=f"[{gov_eval['status'].upper()}] Observed in dialogue: {user_text[:80]}",
-                        embedding=emb,
-                        access_count=1,
-                    )
-                    self.retriever.graph_store.add_entity(node)
-                else:
-                    existing.access_count += 1
-                    # Promote status if corroborated
-                    if gov_eval["status"] == "verified":
-                        existing.entity_type = "verified"
-                    self.retriever.graph_store.add_entity(existing)
+        # Deduplicate candidates preserving occurrence order
+        seen = set()
+        unique_candidates = []
+        for c in candidates:
+            c_norm = c.lower()
+            if c_norm not in seen:
+                seen.add(c_norm)
+                unique_candidates.append(c)
+
+        stored_ids: List[Tuple[str, float]] = []
+        for candidate in unique_candidates:
+            ent_id = candidate.lower()
+
+            # Check Epistemic Governor authority
+            gov_eval = self.governor.evaluate_candidate_memory(candidate, description=user_text)
+            perm = self.governor.check_action_permission("memory_write", {"confidence": gov_eval["confidence"]})
+
+            if not perm.get("allowed", False):
+                continue
+
+            existing = self.retriever.graph_store.get_entity(ent_id)
+            if not existing:
+                emb = self.retriever.encode_text(candidate)
+                node = EntityNode(
+                    id=ent_id,
+                    name=candidate,
+                    entity_type=gov_eval["status"],
+                    description=f"[{gov_eval['status'].upper()}] Observed in dialogue: {user_text[:80]}",
+                    embedding=emb,
+                    access_count=1,
+                )
+                self.retriever.graph_store.add_entity(node)
+            else:
+                existing.access_count += 1
+                if gov_eval["status"] == "verified":
+                    existing.entity_type = "verified"
+                self.retriever.graph_store.add_entity(existing)
+            stored_ids.append((ent_id, float(gov_eval["confidence"])))
+
+        # Wire relational edges between co-occurring salient entities for multi-hop Graph RAG traversal
+        for idx in range(len(stored_ids) - 1):
+            src_id, src_conf = stored_ids[idx]
+            dst_id, dst_conf = stored_ids[idx + 1]
+            if src_id != dst_id:
+                edge = RelationEdge(
+                    source_id=src_id,
+                    predicate="co_occurs_with",
+                    target_id=dst_id,
+                    weight=min(src_conf, dst_conf),
+                    snippet=user_text[:80],
+                )
+                self.retriever.graph_store.add_relation(edge)
 
