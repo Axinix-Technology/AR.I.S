@@ -142,7 +142,7 @@ def download_ultrachat():
         ("train_gen-00001-of-00003-d6a0402e417f35ca.parquet", "train_gen", 1),
         ("train_gen-00002-of-00003-c0db75b92a2f48fd.parquet", "train_gen", 2),
         ("train_sft-00000-of-00003-a3ecf92756993583.parquet", "train_sft", 0),
-        ("train_sft-00001-of-00003-0a1804bcb6ae92c6.parquet", "train_sft", 1),
+        ("train_sft-00001-of-00003-0a1804bcb6ae68c6.parquet", "train_sft", 1),
         ("train_sft-00002-of-00003-ee46ed25cfae92c6.parquet", "train_sft", 2),
         ("test_gen-00000-of-00001-3d4cd8309148a71f.parquet", "test_gen", 0),
         ("test_sft-00000-of-00001-f7dfac4afe5b93f4.parquet", "test_sft", 0),
