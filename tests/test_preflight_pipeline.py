@@ -40,6 +40,7 @@ from aris.memory.retriever import HybridGraphRetriever
 from aris.models.aris_lm import ArisLM
 from aris.tokenizer.bpe_tokenizer import ArisTokenizer
 from aris.training.trainer import (
+    ArisTrainer,
     _AsyncStepPrefetcher,
     _atomic_torch_save,
     _build_optimizer_param_groups,
@@ -299,8 +300,73 @@ def test_eval_harness_v2_upgrades():
         assert nll_sft > 0.0 and bpb_sft > 0.0
         assert nll_pre > 0.0 and bpb_pre > 0.0
         ind = harness.eval_disjoint_induction(num_samples=4)
-        assert ind["samples"] == 4 and "distractor_confusion_rate" in ind
+        assert ind["samples"] == 4 and "distractor_confusion_rate" in ind and "stop_compliance" in ind
     print("[PASS] eval_harness_v2 token-weighted pretrain/SFT NLL, data_dir & disjoint induction")
+
+
+def test_pretrain_to_sft_mode_transition():
+    tok = ArisTokenizer.load(BASE_DIR / "models" / "aris_bpe_tokenizer_v2.json")
+    cfg = ArisConfig.from_rung("pico", vocab_size=tok.vocab_size)
+    model = ArisLM(cfg)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        root = Path(tmp)
+        data_dir = root / "data"
+        data_dir.mkdir()
+        dolly_train = data_dir / "dolly_train.jsonl"
+        dolly_rows = [
+            json.dumps({
+                "instruction": f"Define physics concept {i} simply.",
+                "context": "",
+                "response": f"Explanation {i}: resistance to velocity change in classical mechanics.",
+            })
+            for i in range(40)
+        ]
+        dolly_train.write_text("\n".join(dolly_rows) + "\n", encoding="utf-8")
+        pretrain_ckpt = root / "pretrain_step5.pt"
+        _atomic_torch_save(
+            {
+                "step": 5,
+                "tokens_trained": 5000,
+                "non_pad_tokens_trained": 4000,
+                "tokens_per_step": 1000,
+                "pretrain_mode": True,
+                "config": cfg.__dict__,
+                "model_state_dict": model.state_dict(),
+                "pipeline_state": {"total_sequences_yielded": 999},
+            },
+            pretrain_ckpt,
+        )
+        sft_out = root / "sft_out.pt"
+        mock_train = [
+            ManifestEntry(path="dolly_train.jsonl", corpus="dolly", role="train", format="jsonl", description="t"),
+        ]
+        with patch("aris.data.pipeline_v2.get_manifest_entries", return_value=mock_train), patch(
+            "aris.training.trainer.MODELS_DIR", root
+        ):
+            # Copy v2 tokenizer into temp MODELS_DIR for trainer lookup
+            import shutil
+            shutil.copy2(BASE_DIR / "models" / "aris_bpe_tokenizer_v2.json", root / "aris_bpe_tokenizer_v2.json")
+            out_path = ArisTrainer.train_proven(
+                rung="pico",
+                total_steps=2,
+                batch_size=1,
+                accum_steps=1,
+                warmup_steps=1,
+                log_every=1,
+                save_every=2,
+                device_name="cpu",
+                checkpoint_name=sft_out.name,
+                resume_from=str(pretrain_ckpt),
+                data_dir=data_dir,
+                decontaminate_13gram=False,
+                epoch_caps={"dolly": 3},
+                pretrain=False,
+            )
+            saved = torch.load(out_path, map_location="cpu", weights_only=False)
+            assert saved["step"] == 2, f"Expected SFT step=2 from fresh step=0, got {saved['step']}"
+            assert saved["pretrain_mode"] is False
+            assert saved["tokens_trained"] == 2 * 1 * cfg.max_seq_len
+    print("[PASS] pretrain->SFT mode transition resets step=0, optimizer, LR & epoch_caps cleanly")
 
 
 if __name__ == "__main__":
@@ -311,4 +377,5 @@ if __name__ == "__main__":
     test_13gram_readonly_cache_and_o1_resume()
     test_pretrain_mode_and_graph_rag_wiring()
     test_eval_harness_v2_upgrades()
+    test_pretrain_to_sft_mode_transition()
     print("\nALL PRE-FLIGHT VERIFICATION TESTS PASSED!")

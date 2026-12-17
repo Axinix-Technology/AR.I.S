@@ -452,47 +452,50 @@ class ArisTrainer:
                         )
 
                 ckpt_pretrain = ckpt.get("pretrain_mode")
-                if ckpt_pretrain is not None and ckpt_pretrain != pretrain:
+                is_mode_transition = (ckpt_pretrain is not None and ckpt_pretrain != pretrain)
+                if is_mode_transition:
                     print(
-                        f"  [Mode Transition] Loading checkpoint from pretrain_mode={ckpt_pretrain} "
-                        f"into pretrain_mode={pretrain}."
+                        f"  [Mode Transition] Loading weights ONLY from pretrain_mode={ckpt_pretrain} "
+                        f"into pretrain_mode={pretrain} (fresh SFT step=0, optimizer, LR schedule, and epoch_caps)."
                     )
-                ckpt_tps = ckpt.get("tokens_per_step")
-                if ckpt_tps is not None and ckpt_tps != tokens_per_step:
-                    if not allow_batch_change:
-                        raise ValueError(
-                            f"Checkpoint tokens_per_step={ckpt_tps} differs from current {tokens_per_step}. "
-                            "Pass allow_batch_change=True / --allow-batch-change to rescale remaining steps."
-                        )
-                    prev_tokens = ckpt.get("tokens_trained", ckpt.get("step", 0) * ckpt_tps)
-                    remaining_tokens = max(0, target_token_budget - prev_tokens)
-                    total_steps = ckpt.get("step", 0) + math.ceil(remaining_tokens / tokens_per_step)
-                    budget_cfg.total_steps = total_steps
-                    pipeline.total_target_sequences = total_steps * batch_size * accum_steps
+                    model.load_state_dict(ckpt["model_state_dict"])
+                else:
+                    ckpt_tps = ckpt.get("tokens_per_step")
+                    if ckpt_tps is not None and ckpt_tps != tokens_per_step:
+                        if not allow_batch_change:
+                            raise ValueError(
+                                f"Checkpoint tokens_per_step={ckpt_tps} differs from current {tokens_per_step}. "
+                                "Pass allow_batch_change=True / --allow-batch-change to rescale remaining steps."
+                            )
+                        prev_tokens = ckpt.get("tokens_trained", ckpt.get("step", 0) * ckpt_tps)
+                        remaining_tokens = max(0, target_token_budget - prev_tokens)
+                        total_steps = ckpt.get("step", 0) + math.ceil(remaining_tokens / tokens_per_step)
+                        budget_cfg.total_steps = total_steps
+                        pipeline.total_target_sequences = total_steps * batch_size * accum_steps
 
-                model.load_state_dict(ckpt["model_state_dict"])
-                if "optimizer_state_dict" in ckpt:
-                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-                loaded_scaler_state = ckpt.get("scaler_state_dict")
-                start_step = ckpt.get("step", 0)
-                tokens_trained = ckpt.get("tokens_trained", start_step * tokens_per_step)
-                non_pad_tokens_trained = ckpt.get("non_pad_tokens_trained", 0)
-                budget_cfg.resumed_step = start_step
-                budget_cfg.resumed_tokens = tokens_trained
-                if "pipeline_state" in ckpt:
-                    pipeline.set_state(ckpt["pipeline_state"])
-                if "rng_state" in ckpt:
-                    try:
-                        g_rng = ckpt["rng_state"]
-                        if isinstance(g_rng, torch.Tensor):
-                            g_rng = g_rng.to(device="cpu", dtype=torch.uint8)
-                        torch.set_rng_state(g_rng)
-                    except Exception:
-                        pass
-                print(
-                    f"  Resumed at Step {start_step:,} "
-                    f"({tokens_trained:,} budget tokens / {non_pad_tokens_trained:,} non-pad tokens)"
-                )
+                    model.load_state_dict(ckpt["model_state_dict"])
+                    if "optimizer_state_dict" in ckpt:
+                        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                    loaded_scaler_state = ckpt.get("scaler_state_dict")
+                    start_step = ckpt.get("step", 0)
+                    tokens_trained = ckpt.get("tokens_trained", start_step * tokens_per_step)
+                    non_pad_tokens_trained = ckpt.get("non_pad_tokens_trained", 0)
+                    budget_cfg.resumed_step = start_step
+                    budget_cfg.resumed_tokens = tokens_trained
+                    if "pipeline_state" in ckpt:
+                        pipeline.set_state(ckpt["pipeline_state"])
+                    if "rng_state" in ckpt:
+                        try:
+                            g_rng = ckpt["rng_state"]
+                            if isinstance(g_rng, torch.Tensor):
+                                g_rng = g_rng.to(device="cpu", dtype=torch.uint8)
+                            torch.set_rng_state(g_rng)
+                        except Exception:
+                            pass
+                    print(
+                        f"  Resumed at Step {start_step:,} "
+                        f"({tokens_trained:,} budget tokens / {non_pad_tokens_trained:,} non-pad tokens)"
+                    )
                 if load_source != ckpt_path:
                     print(f"  Target Save Checkpoint: {ckpt_path.name}")
 

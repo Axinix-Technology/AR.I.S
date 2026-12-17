@@ -408,6 +408,7 @@ class ArisEvalHarnessV2:
         answerable_rows = [r for r in tbl.to_pylist() if r.get("answers", {}).get("text")][:max_samples]
         em_scores = []
         f1_scores = []
+        stopped_list = []
 
         for r in answerable_rows:
             q = r.get("question", "").strip()
@@ -415,10 +416,11 @@ class ArisEvalHarnessV2:
             answers = r.get("answers", {}).get("text", [])
             gt = answers[0].strip() if answers else ""
             prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else f"Question: {q}"
-            gen_text, _ = self.generate_greedy(prompt, max_new_tokens=32)
+            gen_text, stopped = self.generate_greedy(prompt, max_new_tokens=32)
             em, f1 = compute_f1_and_em(gen_text, gt)
             em_scores.append(em)
             f1_scores.append(f1)
+            stopped_list.append(1.0 if stopped else 0.0)
 
         mean_em, low_em, high_em = compute_bootstrap_ci(em_scores)
         mean_f1, low_f1, high_f1 = compute_bootstrap_ci(f1_scores)
@@ -429,6 +431,7 @@ class ArisEvalHarnessV2:
             "em_ci_95": (low_em * 100.0, high_em * 100.0),
             "f1_score": mean_f1 * 100.0,
             "f1_ci_95": (low_f1 * 100.0, high_f1 * 100.0),
+            "stop_compliance": float(np.mean(stopped_list)) * 100.0 if stopped_list else 0.0,
         }
 
     def eval_disjoint_induction(self, num_samples: int = 100) -> Dict[str, Any]:
@@ -439,9 +442,10 @@ class ArisEvalHarnessV2:
         gen_stream = SyntheticStreamGenerator(seed=2026)
         correct_scores = []
         distractor_hits = []
+        stopped_list = []
         for idx in range(num_samples):
             prompt, expected, distractors = gen_stream.generate_held_out_sample(idx % 4)
-            gen_text, _ = self.generate_greedy(prompt, max_new_tokens=20)
+            gen_text, stopped = self.generate_greedy(prompt, max_new_tokens=20)
             exp_clean = expected.strip()
             has_target = bool(re.search(rf"\b{re.escape(exp_clean)}\b", gen_text, re.IGNORECASE))
             hit_distractor = any(
@@ -451,6 +455,7 @@ class ArisEvalHarnessV2:
             )
             correct_scores.append(1.0 if (has_target and not hit_distractor) else 0.0)
             distractor_hits.append(1.0 if hit_distractor else 0.0)
+            stopped_list.append(1.0 if stopped else 0.0)
 
         mean_acc, low_acc, high_acc = compute_bootstrap_ci(correct_scores)
         return {
@@ -458,6 +463,7 @@ class ArisEvalHarnessV2:
             "induction_acc": mean_acc * 100.0,
             "induction_ci_95": (low_acc * 100.0, high_acc * 100.0),
             "distractor_confusion_rate": float(np.mean(distractor_hits)) * 100.0 if distractor_hits else 0.0,
+            "stop_compliance": float(np.mean(stopped_list)) * 100.0 if stopped_list else 0.0,
         }
 
     def eval_synthetic_probes(self) -> Dict[str, Any]:
@@ -677,6 +683,12 @@ def evaluate_checkpoints(
         # 6. Synthetic Probes
         probes_res = harness.eval_synthetic_probes()
 
+        stop_values = [
+            gsm_res["stop_compliance"],
+            mbpp_res["stop_compliance"],
+            squad_res["stop_compliance"],
+            ind_res["stop_compliance"],
+        ]
         rec = {
             "checkpoint": label,
             "pretrain_mode": is_pretrain_ckpt,
@@ -692,7 +704,13 @@ def evaluate_checkpoints(
             "mbpp_ci": mbpp_res["ci_95"],
             "squad_f1": squad_res["f1_score"],
             "squad_em": squad_res["exact_match"],
-            "stop_compliance": gsm_res["stop_compliance"],
+            "stop_compliance": float(np.mean(stop_values)),
+            "stop_by_task": {
+                "gsm8k": gsm_res["stop_compliance"],
+                "mbpp": mbpp_res["stop_compliance"],
+                "squad": squad_res["stop_compliance"],
+                "induction": ind_res["stop_compliance"],
+            },
             "rep_rate": gsm_res["rep_rate"],
             "copy_probe": probes_res["copy_probe_acc"],
             "copy_lead": probes_res["copy_lead_acc"],
