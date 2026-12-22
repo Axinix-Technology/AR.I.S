@@ -40,8 +40,17 @@ class ArisInferenceEngine:
         Returns:
             (Batch, PromptLen + GeneratedLen) LongTensor
         """
+        if input_ids.dim() != 2 or input_ids.size(0) < 1 or input_ids.size(1) < 1:
+            raise ValueError(
+                f"ArisInferenceEngine.generate expects non-empty 2D (Batch, PromptLen) input_ids, got shape {tuple(input_ids.shape)}"
+            )
         was_training = model.training
         model.eval()
+
+        if max_new_tokens <= 0:
+            if was_training:
+                model.train()
+            return input_ids
 
         device = input_ids.device
         batch_size, prompt_len = input_ids.shape
@@ -66,9 +75,10 @@ class ArisInferenceEngine:
             offset=0,
         )
 
-        step_logits = _apply_rep_penalty(logits[:, -1, :].clone(), [input_ids])
+        step_logits = logits[:, -1, :].clone()
 
-        # Next token from prefill
+        # Next token from prefill (never penalize prompt input_ids)
+        cls._assert_finite_logits(step_logits)
         if temperature < 1e-4:
             next_tokens = torch.argmax(step_logits, dim=-1, keepdim=True)
         else:
@@ -78,6 +88,7 @@ class ArisInferenceEngine:
         # Update finished states
         finished = finished | (next_tokens.squeeze(-1) == eos_id)
 
+        generated_only: List[torch.Tensor] = [next_tokens]
         generated_ids = [input_ids, next_tokens]
         current_len = prompt_len
 
@@ -94,7 +105,8 @@ class ArisInferenceEngine:
                 offset=current_len - 1,
             )
 
-            penalized_logits = _apply_rep_penalty(step_logits[:, -1, :].clone(), generated_ids)
+            penalized_logits = _apply_rep_penalty(step_logits[:, -1, :].clone(), generated_only)
+            cls._assert_finite_logits(penalized_logits)
 
             if temperature < 1e-4:
                 next_tokens = torch.argmax(penalized_logits, dim=-1, keepdim=True)
@@ -106,6 +118,7 @@ class ArisInferenceEngine:
             next_tokens = torch.where(finished.unsqueeze(-1), torch.full_like(next_tokens, pad_id), next_tokens)
             finished = finished | (next_tokens.squeeze(-1) == eos_id)
 
+            generated_only.append(next_tokens)
             generated_ids.append(next_tokens)
 
         if was_training:
@@ -114,8 +127,18 @@ class ArisInferenceEngine:
         return torch.cat(generated_ids, dim=1)
 
     @staticmethod
-    def _sample_next_token(logits: torch.Tensor, top_k: int = 40, top_p: float = 0.9) -> torch.Tensor:
-        """Applies Top-K and Nucleus (Top-P) sampling."""
+    def _assert_finite_logits(logits: torch.Tensor) -> None:
+        if torch.isnan(logits).any() or torch.isposinf(logits).any() or (~torch.isfinite(logits)).all(dim=-1).any():
+            raise ValueError("Cannot sample from logits containing NaN, +Inf, or all -Inf rows.")
+
+    @classmethod
+    def _sample_next_token(cls, logits: torch.Tensor, top_k: int = 40, top_p: float = 0.9) -> torch.Tensor:
+        """Applies Top-K and Nucleus (Top-P) sampling with strict non-finite logit checks."""
+        cls._assert_finite_logits(logits)
+
+        if top_p == 0.0:
+            return torch.argmax(logits, dim=-1, keepdim=True)
+
         if top_k > 0:
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
             logits[logits < v[:, [-1]]] = -float("Inf")
@@ -130,5 +153,7 @@ class ArisInferenceEngine:
             logits[indices_to_remove] = -float("Inf")
 
         probs = F.softmax(logits, dim=-1)
+        if not torch.isfinite(probs).all() or (probs.sum(dim=-1) <= 0).any():
+            raise ValueError("Sampling probabilities became non-finite or zero-sum after filtering.")
         return torch.multinomial(probs, num_samples=1)
 

@@ -46,6 +46,8 @@ class ArisTransformerBlock(nn.Module):
         sin: torch.Tensor,
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
+        offset: Optional[int] = None,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         # Pre-RMSNorm Attention
         attn_out, new_cache = self.attn(
@@ -54,6 +56,8 @@ class ArisTransformerBlock(nn.Module):
             sin=sin,
             kv_cache=kv_cache,
             use_cache=use_cache,
+            offset=offset,
+            attn_mask=attn_mask,
         )
         x = x + attn_out
 

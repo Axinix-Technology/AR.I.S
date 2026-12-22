@@ -28,5 +28,5 @@ class ArisRMSNorm(nn.Module):
         x_fp32 = x.float()
         variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
         normed = x_fp32 * torch.rsqrt(variance + self.eps)
-        return (normed.to(input_dtype)) * self.weight
+        return (normed * self.weight.to(torch.float32)).to(input_dtype)
 

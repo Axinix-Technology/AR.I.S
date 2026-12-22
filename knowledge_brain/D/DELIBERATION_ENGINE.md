@@ -93,3 +93,19 @@ python run.py chat \
 During the interactive session:
 - If internal deliberation occurred, `[Thought]: ...` is displayed alongside the response.
 - Background memories retrieved from past interactions are continuously factored into subsequent answers.
+
+---
+
+## 5. Hardened Invariants & Adversarial Guards (Verified)
+- **Strict Input & History Validation**: `deliberate()` safely handles empty/`None` inputs without mutating `ArisGraphStore`, validates `history` schema (`role`, `content`), and skips generation/consolidation when `max_new_tokens <= 0`.
+- **Context-Budget & ChatML Preservation**: `max_prompt_tokens` and `effective_new_tokens` are bounded strictly within `model.config.max_seq_len` (preventing silent RoPE extrapolation), and oversized prompts drop `memory_context` or trim user content rather than slicing off leading ChatML framing tokens.
+- **Leak-Proof `<|thought|>` Parsing**: Unclosed `<|thought|>` blocks, empty post-thought outputs, nested thought tags, and all `ArisTokenizer.SPECIAL_TOKENS` are stripped without leaking internal reasoning into `response`.
+- **Unicode Concept Extraction & Epistemic Rejection**: `consolidate_knowledge()` uses `unicodedata`-aware concept extraction (`L`/`N`/`M` categories, preserving Indic/Tamil combining marks, CJK, Cyrillic, and accented Latin), strips whitespace consistently for ID/name parity, auto-binds `governor.graph_store` if unset, and enforces `EpistemicGovernor` rejection for empty/invalid candidates and non-positive/NaN/malformed confidence scores.
+- **Store & Retriever Resilience**: `ArisGraphStore._row_to_entity()` guards against corrupt JSON embeddings, enables `PRAGMA foreign_keys = ON`, deduplicates exact `(source_id, predicate, target_id)` relations, returns `[]` for missing self-paths in `find_paths()`, and `HybridGraphRetriever` preserves `model.training` state during `encode_text()` and guards `top_k <= 0`.
+- **Gate 0+ Brain Foundations (Zero Cross-Doc Leakage, Closed-Loop Tool Execution & Anti-Poisoning)**:
+  - `ArisLM.forward()` accepts `doc_ids` and builds exact vectorized per-document reset RoPE `position_ids` + block-diagonal causal `attn_mask` (`0.0` cross-doc attention leakage).
+  - `ArisRotaryEmbedding._extend_cache()` keeps `cos_cached`/`sin_cached` as registered buffers, and `ArisGQAWithKVCache.forward()` enforces `offset == past_len` on cached steps.
+  - `ArisTokenizer.SPECIAL_TOKENS` is synced directly with Tokenizer V3 IDs `0..16` (zero vocab resize); `_parse_thought_and_response()` natively splits `<|thought|>...<|thought_end|>` to eliminate the `<|im_end|>` stop-token deadlock.
+  - `AutonomousDeliberationEngine.deliberate()` supports a bounded closed-loop `<|tool_call|>...<|tool_result|>...<|tool_response|>` sandbox (`calc` via safe AST evaluator and `memory_search` via `HybridGraphRetriever`), replacing any hallucinated model output after `<|tool_result|>` with real sandbox observations.
+  - `ArisDataPipelineV2` drops overlong premises (zero blind left-truncation), preserves HotpotQA `supporting_facts` sentences, converts GSM8K `<<expr=val>>` into tool calls with `-100`-masked tool-result payloads, caps SQuAD 2.0 unanswerable abstention rows at `<= 25%`, and yields exact `doc_ids` via `iter_packed_with_doc_ids()`.
+  - `EpistemicGovernor` prohibits promoting repeated unverified dialogue claims to `verified`; only explicit Tier 0 confirmation or `tool_verified` provenance upgrades status to `verified`.

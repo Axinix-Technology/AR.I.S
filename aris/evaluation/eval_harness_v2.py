@@ -38,8 +38,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from aris.configs.model_config import ArisConfig
-from aris.data.pipeline_v2 import resolve_data_path
+from aris.data.pipeline_v2 import resolve_data_path, format_gsm8k_answer
 from aris.data.synthetic_stream import SyntheticStreamGenerator
+from aris.inference.generation import ArisInferenceEngine
 from aris.models.aris_lm import ArisLM
 from aris.tokenizer.bpe_tokenizer import ArisTokenizer
 
@@ -62,33 +63,46 @@ def parse_final_calculation_decimal(text: str) -> Optional[str]:
         return None
     if "=" in raw_str:
         raw_str = raw_str.split("=")[-1].strip()
-    raw_str = raw_str.lstrip("$€£¥").rstrip("%").strip()
+    # Strip currency symbols anywhere around a sign (so '-$50.50' becomes '-50.50', never '50')
+    raw_str = re.sub(r"[$€£¥]", "", raw_str).rstrip("%").strip()
     parts = raw_str.split()
     if len(parts) > 1:
         first_token = parts[0].replace(",", "")
         try:
-            Decimal(first_token)
-            raw_str = parts[0]
+            d_first = Decimal(first_token)
+            if d_first.is_finite():
+                raw_str = parts[0]
         except Exception:
             pass
     raw_str = raw_str.rstrip(".,; ")
     if not raw_str or raw_str == ",":
         return None
     clean_str = raw_str.replace(",", "")
+    if "/" in clean_str or clean_str.count(".") > 1:
+        # Never truncate fractions like '3/4' or malformed multi-dot strings like '1.2.3'
+        return None
     try:
         d = Decimal(clean_str)
+        if not d.is_finite():
+            return None
         if d.is_zero():
             return "0"
+        if abs(d) >= Decimal("1e4000"):
+            return str(d.normalize())
         if d == d.to_integral_value():
             return str(int(d))
         normalized = d.normalize()
         res = format(normalized, "f") if ("e" in str(normalized) or "E" in str(normalized)) else str(normalized)
         return res
-    except decimal.InvalidOperation:
+    except (decimal.Overflow, OverflowError):
+        return None
+    except (decimal.DecimalException, ValueError):
         sub_match = re.search(r"[-+]?\d+", clean_str)
         if sub_match:
             try:
                 sub_d = Decimal(sub_match.group(0))
+                if not sub_d.is_finite():
+                    return None
                 return "0" if sub_d.is_zero() else str(sub_d.to_integral_value())
             except Exception:
                 return None
@@ -96,7 +110,7 @@ def parse_final_calculation_decimal(text: str) -> Optional[str]:
 
 
 # =====================================================================
-# 2. SANDBOXED EXECUTION (Phase 2a Verified)
+# 2. SANDBOXED EXECUTION (Audit-Hook Hardened Subprocess)
 # =====================================================================
 def run_sandboxed_candidate(
     code_body: str,
@@ -104,46 +118,166 @@ def run_sandboxed_candidate(
     timeout_sec: float = 3.0,
     mem_cap_mb: int = 256,
 ) -> Tuple[bool, str]:
-    """Runs generated Python code in an isolated subprocess with security interceptors."""
+    """
+    Runs generated Python code in an isolated subprocess with:
+      1. Clean minimal `env=` (zero inherited host secrets like HF_TOKEN / MYSQL_PASSWORD).
+      2. Stateless, immutable closure-bound CPython `sys.addaudithook` covering `open`
+         (both mode strings and `os.open` flags, reads restricted to Python runtime roots),
+         `os.*`, `sys._getframe`, `sys._current_frames`, `gc`, `inspect`, `sqlite3`,
+         `_socket`, `_ctypes`, `winreg`, `_winapi`, and subprocesses.
+      3. Separate compilation of `code_body` and `test_assertions` with a best-effort
+         post-assertion completion sentinel captured strictly inside `_emit_done()` (absent from
+         `_run_isolated` locals and module globals during candidate execution; guards against
+         accidental/naive `sys.exit(0)` or `os._exit(0)`).
+    Note: CPython audit hooks and in-process sentinels are defense-in-depth (`tb_frame`
+    introspection is not audited by CPython, and `object.__subclasses__` has no audit event);
+    untrusted production code execution requires an OS container / rootless sandbox / JobObject.
+    """
+    import uuid
+    sentinel = f"__ARIS_PASS_{uuid.uuid4().hex}__"
     full_script = f"""
 import sys
-sys.modules['socket'] = None
-sys.modules['urllib'] = None
-sys.modules['requests'] = None
-sys.modules['http'] = None
+import os
+import builtins as _builtins
 
-orig_open = open
-def safe_open(file, mode='r', *args, **kwargs):
-    if any(m in mode for m in ('w', 'a', '+', 'x')):
-        raise PermissionError(f"Defense Guard: open write blocked ('{{mode}}')")
-    return orig_open(file, mode, *args, **kwargs)
-import builtins
-builtins.open = safe_open
-import io
-io.open = safe_open
+# Apply OS memory ceiling on POSIX systems
+try:
+    import resource
+    _limit_bytes = {int(mem_cap_mb)} * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (_limit_bytes, _limit_bytes))
+except Exception:
+    pass
 
-# Candidate generated code
-{code_body}
+# Pre-compile candidate and assertions SEPARATELY (sentinel never appears in either code object)
+_cand_code = compile({code_body!r}, "<candidate>", "exec")
+_assert_code = compile({test_assertions!r}, "<assertions>", "exec")
 
-# Verification assertions
-{test_assertions}
+# Build stateless immutable audit hook, import guard & completion emitter inside closures
+def _install_guards(done_token):
+    _allowed_roots = tuple(
+        os.path.normcase(os.path.abspath(p))
+        for p in (sys.prefix, sys.base_prefix, sys.exec_prefix)
+        if p
+    )
+    _write_flags = (
+        getattr(os, "O_WRONLY", 0)
+        | getattr(os, "O_RDWR", 0)
+        | getattr(os, "O_CREAT", 0)
+        | getattr(os, "O_TRUNC", 0)
+        | getattr(os, "O_APPEND", 0)
+    )
+    _blocked_prefixes = (
+        "socket.", "_socket.", "subprocess.", "ctypes.", "_ctypes.",
+        "urllib.", "http.", "ftplib.", "smtplib.", "ssl.", "webbrowser.",
+        "sqlite3.", "winreg.", "_winapi.", "os.", "shutil.", "gc.",
+    )
+    _blocked_events = frozenset((
+        "sys._getframe", "sys._current_frames", "sys._current_exceptions",
+    ))
+    _blocked_modules = frozenset((
+        "os", "socket", "_socket", "urllib", "requests", "http", "subprocess",
+        "ctypes", "_ctypes", "shutil", "sqlite3", "_sqlite3", "winreg",
+        "_winapi", "msvcrt", "ssl", "ftplib", "smtplib", "webbrowser",
+        "multiprocessing", "pty", "fcntl", "pathlib", "tempfile", "glob",
+        "signal", "resource", "mmap", "gc", "inspect", "importlib",
+    ))
+    _normcase = os.path.normcase
+    _abspath = os.path.abspath
+    _fsdecode = os.fsdecode
+    _sep = os.sep
+    _orig_import = _builtins.__import__
+    _out_stream = sys.stdout
+
+    def _in_roots(path_obj):
+        if path_obj is None or isinstance(path_obj, int):
+            return False
+        norm_p = _normcase(_abspath(_fsdecode(path_obj)))
+        return any(norm_p == r or norm_p.startswith(r + _sep) for r in _allowed_roots)
+
+    def _hook(event, args):
+        if event in ("os.listdir", "os.scandir"):
+            if not args or not _in_roots(args[0]):
+                raise PermissionError(f"Defense Guard: blocked directory listing '{{event}}'")
+            return
+        if event in _blocked_events or event in _blocked_modules or event.startswith(_blocked_prefixes):
+            raise PermissionError(f"Defense Guard: blocked event '{{event}}'")
+        if event == "import" and args:
+            mod_root = str(args[0]).split(".", 1)[0]
+            if mod_root in _blocked_modules:
+                raise PermissionError(f"Defense Guard: blocked import '{{args[0]}}'")
+        if event == "open":
+            path_arg = args[0] if len(args) > 0 else None
+            mode_arg = args[1] if len(args) > 1 else None
+            flags_arg = args[2] if len(args) > 2 else 0
+            if isinstance(mode_arg, str) and any(m in mode_arg for m in ("w", "a", "+", "x")):
+                raise PermissionError(f"Defense Guard: open write blocked ('{{mode_arg}}')")
+            if isinstance(flags_arg, int) and (flags_arg & _write_flags):
+                raise PermissionError(f"Defense Guard: os.open write flags blocked ({{flags_arg}})")
+            if isinstance(path_arg, int):
+                raise PermissionError("Defense Guard: raw file descriptor open blocked")
+            if path_arg is not None and not _in_roots(path_arg):
+                raise PermissionError("Defense Guard: file read outside Python runtime blocked")
+
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root = str(name).split(".", 1)[0]
+        if root in _blocked_modules:
+            raise PermissionError(f"Defense Guard: blocked import '{{name}}'")
+        return _orig_import(name, globals, locals, fromlist, level)
+
+    def _emit_done():
+        _out_stream.write(done_token + "\\n")
+        _out_stream.flush()
+
+    sys.addaudithook(_hook)
+    _builtins.__import__ = _safe_import
+    for _bm in list(_blocked_modules):
+        sys.modules.pop(_bm, None)
+    return _emit_done
+
+def _run_isolated(cand_code, assert_code):
+    ns = {{"__name__": "__main__"}}
+    exec(cand_code, ns, ns)
+    exec(assert_code, ns, ns)
+
+_emit = _install_guards({sentinel!r})
+_c = _cand_code
+_a = _assert_code
+_r = _run_isolated
+# Scrub ALL host globals before executing candidate code (so neither _run_isolated locals
+# nor module globals expose policy tables, os, or the sentinel string).
+for _k in list(globals().keys()):
+    if _k not in ("__name__", "__builtins__", "_c", "_a", "_r", "_emit"):
+        del globals()[_k]
+_r(_c, _a)
+_emit()
 """
     tmp_fd, worker_script_str = tempfile.mkstemp(suffix="_eval_worker.py", text=True)
     with open(tmp_fd, "w", encoding="utf-8") as f:
         f.write(full_script)
     worker_script = Path(worker_script_str)
 
+    # Minimal sanitized child environment (never inherit HF_TOKEN, MYSQL_PASSWORD, API keys, etc.)
+    clean_env: Dict[str, str] = {}
+    if sys.platform == "win32":
+        for env_key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+            if env_key in os.environ:
+                clean_env[env_key] = os.environ[env_key]
+
     base_py = getattr(sys, '_base_executable', sys.executable)
     try:
         proc = subprocess.Popen(
-            [base_py, str(worker_script)],
+            [base_py, "-I", str(worker_script)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            cwd=tempfile.gettempdir(),
+            env=clean_env,
         )
         stdout, stderr = proc.communicate(timeout=timeout_sec)
-        if proc.returncode == 0:
+        if proc.returncode == 0 and sentinel in stdout:
             return True, "Execution Passed"
+        if proc.returncode == 0:
+            return False, "Defense Guard: candidate exited early before completing assertions"
         return False, stderr.strip()
     except subprocess.TimeoutExpired:
         proc.kill()
@@ -168,10 +302,10 @@ def compute_bootstrap_ci(scores: List[float], n_boot: int = 1000, seed: int = 42
     mean_val = float(np.mean(arr))
     if len(arr) < 5:
         return mean_val, mean_val, mean_val
-    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
     boot_means = []
     for _ in range(n_boot):
-        sample = np.random.choice(arr, size=len(arr), replace=True)
+        sample = rng.choice(arr, size=len(arr), replace=True)
         boot_means.append(float(np.mean(sample)))
     low, high = np.percentile(boot_means, [2.5, 97.5])
     return mean_val, float(low), float(high)
@@ -250,11 +384,18 @@ class ArisEvalHarnessV2:
         total_bytes = 0
         max_len = getattr(self.model.config, "max_seq_len", 384)
 
+        asst_prefix = (
+            self.tokenizer.generation_prefix("assistant")
+            if hasattr(self.tokenizer, "generation_prefix")
+            else "<|im_start|>assistant\n"
+        )
+        a_header_toks = self.tokenizer.encode(asst_prefix, add_special_tokens=False)
+
         for prompt, resp in pairs[:max_samples]:
             u_chat = self.tokenizer.format_chat_message("user", prompt)
-            a_chat = f"<|im_start|>assistant\n{resp}<|im_end|>\n"
             u_toks = self.tokenizer.encode(u_chat, add_special_tokens=False)
-            a_toks = self.tokenizer.encode(a_chat, add_special_tokens=False)
+            a_body_toks = self.tokenizer.encode(f"{resp}<|im_end|>\n", add_special_tokens=False)
+            a_toks = a_header_toks + a_body_toks
 
             full_seq = (u_toks + a_toks)[:max_len]
             if len(full_seq) < 2:
@@ -262,20 +403,22 @@ class ArisEvalHarnessV2:
 
             if full_sequence_loss:
                 tgt_list = list(full_seq)
-                byte_text = f"{prompt}\n{resp}"
+                byte_text = self.tokenizer.decode(full_seq[1:], skip_special_tokens=False)
             else:
-                if len(full_seq) <= len(u_toks):
+                prompt_and_header_len = len(u_toks) + len(a_header_toks)
+                if len(full_seq) <= prompt_and_header_len:
                     continue
-                resp_len = len(full_seq) - len(u_toks)
-                tgt_list = [-100] * len(u_toks) + list(a_toks[:resp_len])
-                byte_text = resp
+                resp_len = len(full_seq) - prompt_and_header_len
+                scored_resp_toks = list(a_body_toks[:resp_len])
+                tgt_list = [-100] * prompt_and_header_len + scored_resp_toks
+                byte_text = self.tokenizer.decode(scored_resp_toks, skip_special_tokens=False)
 
             inp = torch.tensor([full_seq], dtype=torch.long, device=self.device)
             targets = torch.tensor([tgt_list], dtype=torch.long, device=self.device)
 
             _, loss, _ = self.model(inp, targets=targets)
             valid_toks = sum(1 for t in tgt_list[1:] if t != -100)
-            if loss is not None and not torch.isnan(loss) and valid_toks > 0:
+            if loss is not None and torch.isfinite(loss) and valid_toks > 0:
                 total_nll_sum += loss.item() * valid_toks
                 total_valid_tokens += valid_toks
                 total_bytes += max(1, len(byte_text.encode("utf-8")))
@@ -287,6 +430,31 @@ class ArisEvalHarnessV2:
         bpb = (total_nll_sum / math.log(2.0)) / total_bytes
         return mean_nll, bpb
 
+    def _strip_eval_thought_and_tools(self, raw_with_tokens: str) -> str:
+        """Strips `<|thought|>...<|thought_end|>` and `<|tool_call|>...<|tool_response|>` before scoring answers."""
+        text = raw_with_tokens
+        while "<|thought|>" in text:
+            before, rest = text.split("<|thought|>", 1)
+            if "<|thought_end|>" in rest:
+                _, after = rest.split("<|thought_end|>", 1)
+                text = before + after
+            elif "<|im_end|>" in rest:
+                _, after = rest.split("<|im_end|>", 1)
+                text = before + after
+            else:
+                text = before
+                break
+        while "<|tool_call|>" in text:
+            before, rest = text.split("<|tool_call|>", 1)
+            if "<|tool_response|>" in rest:
+                _, after = rest.split("<|tool_response|>", 1)
+                text = before + after
+            else:
+                text = before
+                break
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        return self.tokenizer.decode(ids, skip_special_tokens=True).strip()
+
     @torch.no_grad()
     def generate_greedy(
         self,
@@ -294,31 +462,115 @@ class ArisEvalHarnessV2:
         max_new_tokens: int = 64,
         stop_token_id: Optional[int] = None,
         repetition_penalty: float = 1.0,
+        enable_tool_sandbox: bool = False,
+        strip_reasoning: bool = False,
+        max_action_steps: int = 4,
     ) -> Tuple[str, bool]:
-        """Greedy autoregressive generation. Returns (text, stopped_on_token)."""
+        """
+        KV-cached greedy autoregressive generation with ChatML-preserving prompt truncation
+        so `len(prompt_ids) + max_new_tokens <= model.config.max_seq_len`.
+        When `enable_tool_sandbox=True` (used for GSM8K V3 tool-calling checkpoints), executes
+        `<|tool_call|>calc: expr<|tool_result|>` in the safe Decimal AST sandbox so evaluation
+        matches training (`-100`-masked tool outputs).
+        Returns (text, stopped_on_token).
+        """
+        from aris.core.deliberation import AutonomousDeliberationEngine
+
         stop_id = stop_token_id if stop_token_id is not None else getattr(self.tokenizer, "im_end_id", 5)
+        pad_id = getattr(self.tokenizer, "pad_id", 0)
+        max_seq_len = max(2, int(getattr(self.model.config, "max_seq_len", 384)))
+        effective_new_tokens = max(0, min(int(max_new_tokens), max_seq_len - 1))
+        if effective_new_tokens == 0:
+            return "", False
+
+        max_prompt_tokens = max(1, max_seq_len - effective_new_tokens)
+        asst_prefix = (
+            self.tokenizer.generation_prefix("assistant")
+            if hasattr(self.tokenizer, "generation_prefix")
+            else "<|im_start|>assistant\n"
+        )
         u_chat = self.tokenizer.format_chat_message("user", prompt)
-        asst_prefix = "<|im_start|>assistant\n"
         input_ids = self.tokenizer.encode(u_chat + asst_prefix, add_special_tokens=False)
-        curr_ids = list(input_ids)
 
+        if len(input_ids) > max_prompt_tokens:
+            empty_shell = self.tokenizer.format_chat_message("user", "") + asst_prefix
+            shell_len = len(self.tokenizer.encode(empty_shell, add_special_tokens=False))
+            body_budget = max(1, max_prompt_tokens - shell_len)
+            prompt_toks = self.tokenizer.encode(prompt, add_special_tokens=False)[:body_budget]
+            trimmed_prompt = self.tokenizer.decode(prompt_toks, skip_special_tokens=True)
+            input_ids = self.tokenizer.encode(
+                self.tokenizer.format_chat_message("user", trimmed_prompt) + asst_prefix,
+                add_special_tokens=False,
+            )
+            if len(input_ids) > max_prompt_tokens:
+                input_ids = input_ids[:max_prompt_tokens]
+
+        base_len = len(input_ids)
+        accum_ids = list(input_ids)
         stopped_on_token = False
-        for _ in range(max_new_tokens):
-            inp = torch.tensor([curr_ids], dtype=torch.long, device=self.device)
-            logits, _, _ = self.model(inp)
-            step_logits = logits[0, -1, :].clone()
-            if repetition_penalty > 1.0 and len(curr_ids) > len(input_ids):
-                gen_so_far = torch.tensor(curr_ids[len(input_ids):], dtype=torch.long, device=self.device).unique()
-                vals = step_logits[gen_so_far]
-                step_logits[gen_so_far] = torch.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
-            next_token = int(torch.argmax(step_logits).item())
-            if next_token == stop_id:
-                stopped_on_token = True
-                break
-            curr_ids.append(next_token)
+        tool_result_id = self.tokenizer.get_optional_token_id("<|tool_result|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+        tool_call_id = self.tokenizer.get_optional_token_id("<|tool_call|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+        steps = max(1, int(max_action_steps)) if (enable_tool_sandbox and tool_result_id is not None) else 1
 
-        gen_tokens = curr_ids[len(input_ids):]
-        text = self.tokenizer.decode(gen_tokens)
+        for step_idx in range(steps):
+            rem = max_seq_len - len(accum_ids)
+            if rem <= 0:
+                break
+            inp_tensor = torch.tensor([accum_ids], dtype=torch.long, device=self.device)
+            out_tensor = ArisInferenceEngine.generate(
+                model=self.model,
+                input_ids=inp_tensor,
+                max_new_tokens=min(effective_new_tokens, rem),
+                temperature=0.0,
+                repetition_penalty=repetition_penalty,
+                eos_id=stop_id,
+                pad_id=pad_id,
+            )
+            raw_step = out_tensor[0, len(accum_ids):].tolist()
+            if not raw_step:
+                break
+            if stop_id in raw_step:
+                stop_pos = raw_step.index(stop_id)
+                step_slice = raw_step[:stop_pos]
+                stopped_on_token = True
+            else:
+                step_slice = raw_step
+
+            if enable_tool_sandbox and tool_result_id is not None:
+                step_txt = self.tokenizer.decode(step_slice, skip_special_tokens=False)
+                c_pos = step_txt.find("<|tool_call|>")
+                r_pos = step_txt.find("<|tool_result|>", c_pos + len("<|tool_call|>")) if c_pos != -1 else -1
+                if c_pos != -1 and r_pos != -1:
+                    raw_call = step_txt[c_pos + len("<|tool_call|>") : r_pos].strip()
+                    if raw_call.lower().startswith("calc:"):
+                        expr = raw_call.split(":", 1)[1].strip()
+                        try:
+                            tool_out = AutonomousDeliberationEngine._safe_eval_arithmetic(expr)
+                        except Exception as exc:
+                            tool_out = f"ERROR: {exc}"
+                    else:
+                        tool_out = f"ERROR: Unsupported tool call '{raw_call}'"
+                    start_s = step_slice.index(tool_call_id) + 1 if (tool_call_id is not None and tool_call_id in step_slice) else 0
+                    try:
+                        cut_pos = step_slice.index(tool_result_id, start_s) + 1
+                        accum_ids.extend(step_slice[:cut_pos])
+                    except ValueError:
+                        accum_ids.extend(step_slice)
+                    accum_ids.extend(self.tokenizer.encode(f"{tool_out}<|tool_response|>", add_special_tokens=False))
+                    stopped_on_token = False
+                    if len(accum_ids) < max_seq_len and step_idx + 1 < steps:
+                        continue
+                    break
+
+            accum_ids.extend(step_slice)
+            break
+
+        gen_tokens = accum_ids[base_len:]
+        if strip_reasoning:
+            raw_with_tokens = self.tokenizer.decode(gen_tokens, skip_special_tokens=False)
+            text = self._strip_eval_thought_and_tools(raw_with_tokens)
+        else:
+            text = self.tokenizer.decode(gen_tokens)
         return text.strip(), stopped_on_token
 
     # -----------------------------------------------------------------
@@ -341,7 +593,9 @@ class ArisEvalHarnessV2:
             q = r.get("question", "").strip()
             a = r.get("answer", "").strip()
             gt_val = parse_final_calculation_decimal(a)
-            gen_text, stopped = self.generate_greedy(q, max_new_tokens=128)
+            gen_text, stopped = self.generate_greedy(
+                q, max_new_tokens=128, enable_tool_sandbox=True, strip_reasoning=True
+            )
             pred_val = parse_final_calculation_decimal(gen_text)
             correct = 1.0 if (pred_val is not None and gt_val is not None and pred_val == gt_val) else 0.0
             scores.append(correct)
@@ -416,8 +670,10 @@ class ArisEvalHarnessV2:
             answers = r.get("answers", {}).get("text", [])
             gt = answers[0].strip() if answers else ""
             prompt = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else f"Question: {q}"
-            gen_text, stopped = self.generate_greedy(prompt, max_new_tokens=32)
-            em, f1 = compute_f1_and_em(gen_text, gt)
+            gen_text, stopped = self.generate_greedy(prompt, max_new_tokens=32, strip_reasoning=True)
+            gold_list = [a.strip() for a in answers if isinstance(a, str) and a.strip()] or [""]
+            em_cands, f1_cands = zip(*(compute_f1_and_em(gen_text, g) for g in gold_list))
+            em, f1 = max(em_cands), max(f1_cands)
             em_scores.append(em)
             f1_scores.append(f1)
             stopped_list.append(1.0 if stopped else 0.0)
@@ -560,7 +816,8 @@ def evaluate_checkpoints(
     if custom_ckpt and Path(custom_ckpt).exists():
         try:
             meta = torch.load(custom_ckpt, map_location="cpu", weights_only=False)
-            ckpt_vocab_size = meta.get("config", {}).get("vocab_size")
+            meta_cfg = meta.get("config") or meta.get("model_config") or {}
+            ckpt_vocab_size = meta_cfg.get("vocab_size")
         except Exception:
             ckpt_vocab_size = None
 
@@ -599,7 +856,7 @@ def evaluate_checkpoints(
     if gsm_file.exists():
         gsm_tbl = pq.read_table(gsm_file)
         for r in gsm_tbl.to_pylist()[:max_samples]:
-            corpus_pairs["gsm8k_test"].append((r["question"], r["answer"]))
+            corpus_pairs["gsm8k_test"].append((r["question"], format_gsm8k_answer(r["answer"], tokenizer)))
 
     sq_file = resolve_data_path(resolved_data_dir, "data/squad_v2/validation.parquet")
     if sq_file.exists():
@@ -626,8 +883,8 @@ def evaluate_checkpoints(
                     corpus_pairs[split_key].append((d[0].get("content", ""), d[1].get("content", "")))
 
     held_out_pairs = [pair for plist in corpus_pairs.values() for pair in plist]
-    print(f"Total Held-Out Validation Pairs: {len(held_out_pairs):,} "
-          f"({{k: len(v) for k, v in corpus_pairs.items()}})\n")
+    corpus_counts = {k: len(v) for k, v in corpus_pairs.items()}
+    print(f"Total Held-Out Validation Pairs: {len(held_out_pairs):,} ({corpus_counts})\n")
 
     # Baseline 1: Uniform LM
     uniform_nll = math.log(tokenizer.vocab_size)
@@ -642,18 +899,19 @@ def evaluate_checkpoints(
 
         print(f"Evaluating {label} on Clean Held-Out Sets on {device}...")
         state_dict = torch.load(ckpt_path, map_location=device, weights_only=False)
-        cfg_dict = state_dict.get("config", {})
-        
-        cfg = ArisConfig(
-            vocab_size=cfg_dict.get("vocab_size", tokenizer.vocab_size),
-            max_seq_len=cfg_dict.get("max_seq_len", 384),
-            embed_dim=cfg_dict.get("embed_dim", 512),
-            num_layers=cfg_dict.get("num_layers", 8),
-            num_query_heads=cfg_dict.get("num_query_heads", 8),
-            num_kv_heads=cfg_dict.get("num_kv_heads", 2),
-            ff_dim=cfg_dict.get("ff_dim", 1408),
-            tie_word_embeddings=True,
-        )
+        if "config" in state_dict or "model_config" in state_dict:
+            cfg = ArisConfig.from_checkpoint(state_dict)
+        else:
+            cfg = ArisConfig(
+                vocab_size=tokenizer.vocab_size,
+                max_seq_len=384,
+                embed_dim=512,
+                num_layers=8,
+                num_query_heads=8,
+                num_kv_heads=2,
+                ff_dim=1408,
+                tie_word_embeddings=True,
+            )
         model = ArisLM(cfg).to(device)
         model.load_state_dict(state_dict["model_state_dict"])
 

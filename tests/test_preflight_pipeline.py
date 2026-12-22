@@ -265,8 +265,17 @@ def test_13gram_readonly_cache_and_o1_resume():
 def test_pretrain_mode_and_graph_rag_wiring():
     tok = ArisTokenizer.load(BASE_DIR / "models" / "aris_bpe_tokenizer_v3.json")
     gen = SyntheticStreamGenerator(seed=99)
-    inps, tgts = gen.pack_synthetic_sequence(tok, max_seq_len=128, pretrain_mode=True)
-    assert inps == tgts and -100 not in tgts, "pretrain_mode=True should not mask prompt tokens with -100"
+    inps, tgts, doc_ids = gen.pack_synthetic_with_doc_ids(tok, max_seq_len=128, pretrain_mode=True)
+    assert len(inps) == len(tgts) == len(doc_ids) and len(set(doc_ids)) >= 2, (
+        "Expected multiple isolated doc_ids in packed synthetic sequence"
+    )
+    # First doc token and intra-doc tokens are unmasked; 2nd+ doc start tokens MUST be masked with -100
+    assert tgts[0] == inps[0]
+    for i in range(1, len(doc_ids)):
+        if doc_ids[i] != doc_ids[i - 1]:
+            assert tgts[i] == -100, f"Expected cross-example boundary mask at pos {i}"
+        else:
+            assert tgts[i] == inps[i], f"Expected unmasked pretrain target inside doc at pos {i}"
 
     cfg = ArisConfig.from_rung("pico", vocab_size=tok.vocab_size)
     model = ArisLM(cfg)
@@ -369,6 +378,123 @@ def test_pretrain_to_sft_mode_transition():
     print("[PASS] pretrain->SFT mode transition resets step=0, optimizer, LR & epoch_caps cleanly")
 
 
+def test_packed_pacing_and_boundary_mask():
+    """Verifies packed sequence counter paces against packed sequences and masks doc2[0] target."""
+    from aris.data.pipeline_v2 import ArisDataPipelineV2
+
+    tok = ArisTokenizer.load(BASE_DIR / "models" / "aris_bpe_tokenizer_v2.json")
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = Path(tmp) / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        dolly_train = data_dir / "dolly_train.jsonl"
+        rows = [
+            json.dumps({"instruction": f"Q{i}", "context": "", "response": f"A{i}"})
+            for i in range(12)
+        ]
+        dolly_train.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        from aris.data.manifest import ManifestEntry
+        mock_train = [ManifestEntry(path="dolly_train.jsonl", corpus="dolly", role="train", format="jsonl", description="t")]
+        with patch("aris.data.pipeline_v2.get_manifest_entries", return_value=mock_train):
+            pipe = ArisDataPipelineV2(
+                tokenizer=tok,
+                max_seq_len=128,
+                decontaminate_13gram=False,
+                epoch_caps={"dolly": 1},
+                seed=7,
+                data_dir=data_dir,
+                strict_manifest=True,
+                total_target_sequences=100,
+                pack_sequences=True,
+                pretrain_mode=True,
+            )
+            packed = list(iter(pipe))
+            assert len(packed) >= 1
+            assert pipe.total_packed_sequences_yielded == len(packed)
+            assert pipe.total_sequences_yielded > pipe.total_packed_sequences_yielded
+            # Packed pretrain sequence must have at least one -100 boundary mask on doc2[0]
+            assert any(int((y == -100).sum().item()) >= 1 for _, y in packed), "Expected doc2[0] = -100 boundary mask!"
+    print("[PASS] packed pacing counter and cross-doc boundary mask verified")
+
+
+def test_kv_cache_multitoken_causality():
+    """Verifies ArisLM with kv_cache + T > 1 matches non-cached full-sequence causal logits."""
+    from aris.configs.model_config import ArisConfig
+    from aris.models.aris_lm import ArisLM
+
+    torch.manual_seed(0)
+    cfg = ArisConfig(
+        vocab_size=64,
+        max_seq_len=32,
+        embed_dim=32,
+        num_layers=2,
+        num_query_heads=4,
+        num_kv_heads=2,
+        ff_dim=64,
+        dropout=0.0,
+    )
+    model = ArisLM(cfg).eval()
+    x = torch.randint(0, 64, (1, 8))
+    with torch.no_grad():
+        full_logits, _, _ = model(x, use_cache=False, offset=0)
+        _, _, cache = model(x[:, :4], use_cache=True, offset=0)
+        chunk_logits, _, _ = model(x[:, 4:], kv_caches=cache, use_cache=True, offset=4)
+    assert torch.allclose(full_logits[:, 4:, :], chunk_logits, atol=1e-5), "Chunked KV-cache broke causality!"
+    print("[PASS] KV-cache T>1 chunked prefill causality matches full forward pass")
+
+
+def test_inference_prompt_not_penalized_and_zero_max_tokens():
+    """Verifies max_new_tokens=0 returns input_ids and repetition_penalty ignores prompt tokens."""
+    from aris.configs.model_config import ArisConfig
+    from aris.models.aris_lm import ArisLM
+    from aris.inference.generation import ArisInferenceEngine
+
+    torch.manual_seed(0)
+    cfg = ArisConfig(
+        vocab_size=64,
+        max_seq_len=32,
+        embed_dim=32,
+        num_layers=1,
+        num_query_heads=2,
+        num_kv_heads=1,
+        ff_dim=64,
+        dropout=0.0,
+    )
+    model = ArisLM(cfg).eval()
+    x = torch.tensor([[10, 11, 12]], dtype=torch.long)
+    out0 = ArisInferenceEngine.generate(model, x, max_new_tokens=0)
+    assert torch.equal(out0, x)
+
+    with torch.no_grad():
+        logits, _, _ = model(x, use_cache=False, offset=0)
+        expected_first = int(torch.argmax(logits[0, -1, :]).item())
+    out1 = ArisInferenceEngine.generate(model, x, max_new_tokens=1, temperature=0.0, repetition_penalty=10.0)
+    assert int(out1[0, -1].item()) == expected_first
+    print("[PASS] ArisInferenceEngine max_new_tokens=0 & prompt-non-penalization verified")
+
+
+def test_retriever_relevance_gate():
+    """Verifies HybridGraphRetriever.retrieve returns [] when no entity meets similarity/overlap gate."""
+    from aris.memory.graph_store import ArisGraphStore, EntityNode
+    from aris.memory.retriever import HybridGraphRetriever
+
+    tok = ArisTokenizer.load(BASE_DIR / "models" / "aris_bpe_tokenizer_v2.json")
+    with tempfile.TemporaryDirectory() as tmp:
+        gs = ArisGraphStore(db_path=Path(tmp) / "kg.sqlite3")
+        gs.add_entity(EntityNode(
+            id="noise1",
+            name="zzzznoise",
+            entity_type="hypothesis",
+            description="unrelated token",
+            embedding=[1.0, 0.0, 0.0, 0.0],
+        ))
+        ret = HybridGraphRetriever(gs, tokenizer=tok, model=None, device="cpu")
+        with patch.object(ret, "encode_text", return_value=[0.0, 1.0, 0.0, 0.0]):
+            res = ret.retrieve("hello world", top_k=3)
+            assert res == [], f"Expected empty retrieval for orthogonal noise, got {res}"
+    print("[PASS] HybridGraphRetriever relevance gate filters unrelated noise")
+
+
 if __name__ == "__main__":
     test_compile_all_modified()
     test_param_counts_and_weight_decay()
@@ -378,4 +504,8 @@ if __name__ == "__main__":
     test_pretrain_mode_and_graph_rag_wiring()
     test_eval_harness_v2_upgrades()
     test_pretrain_to_sft_mode_transition()
+    test_packed_pacing_and_boundary_mask()
+    test_kv_cache_multitoken_causality()
+    test_inference_prompt_not_penalized_and_zero_max_tokens()
+    test_retriever_relevance_gate()
     print("\nALL PRE-FLIGHT VERIFICATION TESTS PASSED!")

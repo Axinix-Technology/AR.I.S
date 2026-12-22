@@ -27,13 +27,18 @@ from aris.training.merging import ModelMerger
 
 def handle_train_tokenizer(args):
     """
-    Trains Byte-Level BPE Tokenizer on text extracted from UltraChat Parquet shards.
+    Trains Byte-Level BPE Tokenizer strictly on `role="train"` UltraChat shards from manifest.py
+    (never globs held-out test_gen / test_sft or excluded duplicate shards).
     """
-    parquet_dir = DATA_DIR / "ultrachat_200k" / "data"
-    print(f"\nScanning Parquet shards in: {parquet_dir}...")
-    shards = list(parquet_dir.glob("*.parquet"))
+    from aris.data.manifest import get_manifest_entries
+    from aris.data.pipeline_v2 import resolve_data_path
+
+    uc_train_entries = [e for e in get_manifest_entries(role="train") if e.corpus == "ultrachat"]
+    shards = [resolve_data_path(BASE_DIR, e.path) for e in uc_train_entries]
+    shards = [p for p in shards if p.exists()]
+    print(f"\nUsing {len(shards)} manifest-approved UltraChat train shard(s)...")
     if not shards:
-        print(f"Error: No Parquet shards found in {parquet_dir}")
+        print(f"Error: No manifest-approved UltraChat train shards found under {DATA_DIR}")
         return
 
     def text_iterator():
@@ -84,8 +89,10 @@ def handle_train_lm(args):
     if getattr(args, "milestone_steps", None):
         try:
             milestone_steps = [int(s.strip()) for s in args.milestone_steps.split(",") if s.strip()]
-        except Exception:
-            milestone_steps = [7500, 10000, 15000, 20000]
+        except ValueError as exc:
+            raise ValueError(f"Invalid --milestone-steps value {args.milestone_steps!r}: expected comma-separated integers") from exc
+        if any(m <= 0 for m in milestone_steps):
+            raise ValueError(f"All --milestone-steps must be positive integers, got {milestone_steps}")
 
     ArisTrainer.train_proven(
         rung=args.rung,
@@ -117,15 +124,30 @@ def handle_chat(args):
     """
     Runs autonomous interactive cognitive dialogue directly through ArisLM with KV Caching and Repetition Penalty.
     """
-    tok_path = Path(args.tokenizer) if args.tokenizer else TOKENIZER_PATH
     ckpt_path = Path(args.checkpoint) if args.checkpoint else LM_CHECKPOINT_PATH
-
-    if not tok_path.exists():
-        print(f"Error: Tokenizer not found at {tok_path}.")
-        return
 
     if not ckpt_path.exists():
         print(f"Error: Model checkpoint not found at {ckpt_path}. Please run training first.")
+        return
+
+    model, step = ArisTrainer.load_model(ckpt_path, device=DEVICE)
+
+    if args.tokenizer:
+        tok_path = Path(args.tokenizer)
+    else:
+        v3_candidates = [ckpt_path.parent / "aris_bpe_tokenizer_v3.json", MODELS_DIR / "aris_bpe_tokenizer_v3.json"]
+        if model.config.vocab_size == 16384:
+            found_v3 = next((p for p in v3_candidates if p.exists()), None)
+            if found_v3 is None:
+                raise FileNotFoundError(
+                    f"Checkpoint requires 16,384-vocab V3 tokenizer, not found in {[str(p) for p in v3_candidates]}"
+                )
+            tok_path = found_v3
+        else:
+            tok_path = TOKENIZER_PATH
+
+    if not tok_path.exists():
+        print(f"Error: Tokenizer not found at {tok_path}.")
         return
 
     print(f"\n=======================================================")
@@ -139,47 +161,48 @@ def handle_chat(args):
     print(f"Type 'exit' or 'quit' to end session.\n")
 
     tokenizer = ArisTokenizer.load(tok_path)
-    model, step = ArisTrainer.load_model(ckpt_path, device=DEVICE)
 
-    # Initialize Hybrid Neuro-Symbolic Graph RAG & Deliberation Engine
-    graph_store = ArisGraphStore()
-    retriever = HybridGraphRetriever(graph_store, tokenizer=tokenizer, model=model, device=DEVICE)
-    deliberator = AutonomousDeliberationEngine(model=model, tokenizer=tokenizer, retriever=retriever, device=DEVICE)
+    # Initialize Hybrid Neuro-Symbolic Graph RAG & Deliberation Engine (persistent SQLite connection for chat session)
+    with ArisGraphStore(persistent_connection=True) as graph_store:
+        retriever = HybridGraphRetriever(graph_store, tokenizer=tokenizer, model=model, device=DEVICE)
+        deliberator = AutonomousDeliberationEngine(model=model, tokenizer=tokenizer, retriever=retriever, device=DEVICE)
 
-    history = [
-        {"role": "system", "content": "You are AR.I.S, an autonomous, intelligent cognitive language agent."}
-    ]
+        history = []
 
-    while True:
-        try:
-            user_input = input("aris> ").strip()
-            if not user_input:
-                continue
-            if user_input.lower() in ("exit", "quit", "q"):
-                print("Session ended.")
+        while True:
+            try:
+                user_input = input("aris> ").strip()
+                if not user_input:
+                    continue
+                if user_input.lower() in ("exit", "quit", "q"):
+                    print("Session ended.")
+                    break
+
+                # Execute autonomous deliberation cycle
+                result = deliberator.deliberate(
+                    user_input=user_input,
+                    history=history,
+                    max_new_tokens=args.max_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    top_p=args.top_p,
+                    repetition_penalty=args.repetition_penalty,
+                )
+
+                if result.get("tool_trace"):
+                    for t in result["tool_trace"]:
+                        print(f"\n[Tool:{t['tool']}] {t['input']} -> {t['output']}")
+                if result.get("thought"):
+                    print(f"\n[Thought]: {result['thought']}")
+                print(f"\n{result['response']}\n")
+
+                if result["response"]:
+                    history.append({"role": "user", "content": user_input})
+                    history.append({"role": "assistant", "content": result["response"]})
+
+            except (KeyboardInterrupt, EOFError):
+                print("\nSession ended.")
                 break
-
-            # Execute autonomous deliberation cycle
-            result = deliberator.deliberate(
-                user_input=user_input,
-                history=history,
-                max_new_tokens=args.max_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                top_p=args.top_p,
-                repetition_penalty=args.repetition_penalty,
-            )
-
-            if result.get("thought"):
-                print(f"\n[Thought]: {result['thought']}")
-            print(f"\n{result['response']}\n")
-
-            history.append({"role": "user", "content": user_input})
-            history.append({"role": "assistant", "content": result["response"]})
-
-        except (KeyboardInterrupt, EOFError):
-            print("\nSession ended.")
-            break
 
 
 def handle_eval(args):

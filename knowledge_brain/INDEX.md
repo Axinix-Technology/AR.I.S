@@ -45,11 +45,14 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 - [Multi-Corpus Cognitive Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/M/MULTI_CORPUS_COGNITIVE_ARCHITECTURE.md) — Unified 7-pillar streaming architecture combining UltraChat, Universal Dependencies, QA-SRL 2020, HotpotQA, GSM8K, MBPP, and LLaVA-Instruct.
 
 ### [P]
+- [Pipeline Packing, Causality & Inference Integrity Fixes](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/P/PIPELINE_PACKING_AND_INFERENCE_INTEGRITY.md) — Root-cause fixes for packed-sequence epoch pacing, cross-doc boundary loss masking, chunked KV-cache causality, token-weighted SFT grad accumulation, and Graph RAG / chat hygiene.
 - [Plan of Action: Clean Verification & Gen 3 (2×) Scaling Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/P/PLAN_OF_ACTION_GEN3_SCALING.md) — Strategic roadmap from Phase 2b pilot verification to Gen 3 (53.5M parameters, 2x doubling) with 5 advanced cognitive curricula.
+- [Pre-Training 20-Item Audit & Runtime Integrity Fixes](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/P/PRETRAINING_20_ITEM_AUDIT_AND_RUNTIME_INTEGRITY.md) — End-to-end pre-launch fixes for RoPE AMP dtype safety, assistant-header SFT masking, FP16 GradScaler backoff, depth-scaled residual init, information-theoretic memory salience, KV-cached eval parity, and bit-identical resumption.
 - [Problem Solving & Mathematical Reasoning](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/P/PROBLEM_SOLVING_REASONING.md) — Multi-step word problems, arithmetic calculation steps, and latent deduction chains via OpenAI GSM8K.
 
 ### [Q]
 - [QA & High-Density Instruction Dataset Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/Q/QA_AND_INSTRUCTION_DATASET_ARCHITECTURE.md) — Gold-standard open QA corpora (SQuAD 2.0, Dolly-15k, SmolTalk), addressing lexical over-saturation and thought-answer extraction.
+- [Quad Verification Roles](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/Q/QUAD_VERIFICATION_ROLES.md) — Four-role independent verification, adversarial worst-case stress-testing, line-by-line code audit, and pixel-by-pixel anti-AI-slop UI gatekeeper (`fact-checker`, `red-team-hacker`, `code-auditor`, `ui-perfectionist`).
 
 ### [R]
 - [Reasoning Pipeline](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/R/REASONING_PIPELINE.md) — Multi-hop evidence extraction and word-level causal attribution pipeline using neural latent thought tokens.
@@ -61,7 +64,6 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 ### [T]
 - [Ten-X (10×) Chinchilla Scaling Protocol & High-Density QA Ingestion](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TEN_X_CHINCHILLA_SCALING_PROTOCOL.md) — 10× parameter budget training run (267.5M tokens, 21,768 steps) with OpenHermes & NuminaMath CoT integration on Tesla T4 GPU.
 - [Tokenizer V3 & Gen 3 Architecture (1,024 Context Window)](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TOKENIZER_V3_AND_GEN3_CONFIGURATION.md) — 16,384 vocabulary size, native tool-calling tokens (<|tool_call|>, <|tool_response|>), digits splitting, and 63.6M parameter model configuration with 1,024-token active context.
-- [Triad Verification Roles](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/T/TRIAD_VERIFICATION_ROLES.md) — Three-role independent verification, adversarial worst-case stress-testing, and line-by-line code audit protocol (`fact-checker`, `red-team-hacker`, `code-auditor`).
 
 ### [U]
 - [Unified CLI & Cognitive Runtime Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/U/UNIFIED_CLI_AND_RUNTIME_ARCHITECTURE.md) — Single production entrypoint (run.py) unifying manifest-driven training, Gen 3 rungs, repetition-penalized KV cache chat, and clean held-out evaluation.

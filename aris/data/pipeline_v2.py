@@ -12,6 +12,7 @@ Key Capabilities:
 from __future__ import annotations
 import os
 import re
+import gzip
 import json
 import zlib
 import array
@@ -66,18 +67,23 @@ def _hash_13gram_ints(word_hashes: List[int], start: int) -> int:
     return (h1 << 32) | h2
 
 
+def _normalize_13gram_words(text: str) -> List[str]:
+    """Lowercases and strips punctuation so trailing commas/periods never defeat 13-gram matching."""
+    return re.findall(r"\w+", text.lower())
+
+
 def hash_13gram(window: str) -> int:
     """Deterministic 64-bit hash for a normalized 13-word window."""
-    words = window.strip().lower().split()
+    words = _normalize_13gram_words(window)
     if len(words) != 13:
-        digest = hashlib.blake2b(window.encode("utf-8"), digest_size=8).digest()
+        digest = hashlib.blake2b(" ".join(words).encode("utf-8"), digest_size=8).digest()
         return int.from_bytes(digest, "little", signed=False)
     wh = [zlib.crc32(w.encode("utf-8")) for w in words]
     return _hash_13gram_ints(wh, 0)
 
 
 def _extract_13gram_hashes_from_text(text: str, out_hashes: Set[int]) -> None:
-    words = text.strip().lower().split()
+    words = _normalize_13gram_words(text)
     if len(words) < 13:
         return
     wh = [zlib.crc32(w.encode("utf-8")) for w in words]
@@ -107,55 +113,92 @@ def _pick_writable_cache_dir(preferred: Optional[Path], data_dir: Path) -> Path:
     return Path.cwd()
 
 
+def _extract_13grams_from_row(row: Dict[str, Any], hashes: Set[int]) -> None:
+    """Extracts 13-gram hashes from flat strings, HotpotQA dict contexts, and chat message lists."""
+    for key in ("instruction", "response", "question", "answer", "text", "code", "sentence"):
+        val = row.get(key)
+        if isinstance(val, str) and val:
+            _extract_13gram_hashes_from_text(val, hashes)
+    ctx = row.get("context")
+    if isinstance(ctx, str) and ctx:
+        _extract_13gram_hashes_from_text(ctx, hashes)
+    elif isinstance(ctx, dict):
+        for sent_group in ctx.get("sentences", []):
+            if isinstance(sent_group, list):
+                joined = " ".join(s for s in sent_group if isinstance(s, str))
+                if joined:
+                    _extract_13gram_hashes_from_text(joined, hashes)
+    msgs = row.get("messages")
+    if isinstance(msgs, list):
+        for msg in msgs:
+            if isinstance(msg, dict):
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    _extract_13gram_hashes_from_text(content, hashes)
+
+
 def build_or_load_13gram_hashes(
     data_dir: Optional[Path] = None,
     cache_dir: Optional[Path] = None,
 ) -> Set[int]:
     """
-    Loads precomputed 64-bit 13-gram hashes for all `role="held-out"` manifest datasets,
-    or computes and caches them once in a writable directory.
+    Loads precomputed 64-bit 13-gram hashes for all `role="held-out"` manifest datasets
+    (including `.parquet`, `.jsonl`, `.jsonl.gz`, and HotpotQA dict contexts),
+    validated against a source-file fingerprint so partial caches never go permanently stale.
     """
     resolved_data_dir = data_dir if data_dir is not None else Path(os.environ.get("ARIS_DATA_DIR", BASE_DIR))
     writable_dir = _pick_writable_cache_dir(cache_dir, resolved_data_dir)
     cache_path = writable_dir / "decontam_13gram_hashes_v2.bin"
+    meta_path = writable_dir / "decontam_13gram_hashes_v2.meta.json"
 
-    if cache_path.exists() and cache_path.stat().st_size > 0:
-        arr = array.array("Q")
-        with open(cache_path, "rb") as f:
-            arr.frombytes(f.read())
-        return set(arr)
-
-    hashes: Set[int] = set()
+    held_out_files: List[Tuple[str, Path]] = []
+    fp_records: List[Dict[str, Any]] = []
     for entry in get_manifest_entries(role="held-out"):
         p = resolve_data_path(resolved_data_dir, entry.path)
-        if not p.exists():
-            continue
+        if p.exists():
+            st = p.stat()
+            held_out_files.append((entry.path, p))
+            fp_records.append({"path": entry.path, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    fingerprint = hashlib.sha256(json.dumps(fp_records, sort_keys=True).encode("utf-8")).hexdigest()
+
+    if cache_path.exists() and meta_path.exists() and cache_path.stat().st_size > 0:
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw = cache_path.read_bytes()
+            if meta.get("fingerprint") == fingerprint and (len(raw) % 8 == 0):
+                arr = array.array("Q")
+                arr.frombytes(raw)
+                return set(arr)
+        except Exception:
+            pass
+
+    hashes: Set[int] = set()
+    for _, p in held_out_files:
+        suffixes = "".join(p.suffixes).lower()
         if p.suffix == ".parquet":
             pf = pq.ParquetFile(p)
             for rg_idx in range(pf.num_row_groups):
                 tbl = pf.read_row_group(rg_idx)
                 for row in tbl.to_pylist():
-                    for key in ("question", "answer", "text", "code", "context"):
-                        val = row.get(key)
-                        if isinstance(val, str) and val:
-                            _extract_13gram_hashes_from_text(val, hashes)
-                    msgs = row.get("messages")
-                    if isinstance(msgs, list):
-                        for msg in msgs:
-                            if isinstance(msg, dict):
-                                content = msg.get("content")
-                                if isinstance(content, str) and content:
-                                    _extract_13gram_hashes_from_text(content, hashes)
+                    _extract_13grams_from_row(row, hashes)
+        elif suffixes.endswith(".jsonl.gz"):
+            with gzip.open(p, "rt", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        _extract_13grams_from_row(json.loads(line), hashes)
+                    except json.JSONDecodeError:
+                        continue
         elif p.suffix == ".jsonl":
             with open(p, "r", encoding="utf-8") as f:
                 for line in f:
                     if not line.strip():
                         continue
-                    row = json.loads(line)
-                    for key in ("instruction", "context", "response", "question", "answer"):
-                        val = row.get(key)
-                        if isinstance(val, str) and val:
-                            _extract_13gram_hashes_from_text(val, hashes)
+                    try:
+                        _extract_13grams_from_row(json.loads(line), hashes)
+                    except json.JSONDecodeError:
+                        continue
 
     if hashes:
         tmp_cache = cache_path.with_suffix(".bin.tmp")
@@ -165,7 +208,40 @@ def build_or_load_13gram_hashes(
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_cache, cache_path)
+        meta_path.write_text(json.dumps({"fingerprint": fingerprint, "count": len(hashes)}), encoding="utf-8")
     return hashes
+
+
+def format_gsm8k_answer(answer: str, tokenizer: Any) -> str:
+    """
+    Converts GSM8K `<<expr=val>>` calculator annotations into the exact text the model is trained on.
+    - Tokenizers with tool tokens: `<|tool_call|>calc: expr<|tool_result|>val<|tool_response|>`
+      (an executable trace the deliberation engine can run in its sandbox).
+    - Tokenizers without tool tokens: inline `(expr=val)`.
+    Shared by training (ArisDataPipelineV2) and held-out evaluation so GSM8K NLL/BPB is measured
+    on the same surface form the model was trained to produce.
+    """
+    has_tool_tokens = (
+        hasattr(tokenizer, "get_optional_token_id")
+        and tokenizer.get_optional_token_id("<|tool_call|>") is not None
+        and tokenizer.get_optional_token_id("<|tool_result|>") is not None
+        and tokenizer.get_optional_token_id("<|tool_response|>") is not None
+    )
+
+    def _repl(match: re.Match) -> str:
+        inner = match.group(1).strip()
+        if "=" not in inner:
+            return match.group(0)
+        expr, val = inner.rsplit("=", 1)
+        expr = expr.strip()
+        val = val.strip()
+        if not expr or not val:
+            return match.group(0)
+        if has_tool_tokens:
+            return f"<|tool_call|>calc: {expr}<|tool_result|>{val}<|tool_response|>"
+        return f"({expr}={val})"
+
+    return re.sub(r"<<([^<>]*)>>", _repl, answer).strip()
 
 
 class ArisDataPipelineV2(IterableDataset):
@@ -210,6 +286,18 @@ class ArisDataPipelineV2(IterableDataset):
         self.synthetic_tokens_yielded = 0
         self.total_tokens_yielded = 0
 
+        # Pipeline-local RNGs (never touch global random / torch RNG so background prefetching
+        # cannot race with main-thread model initialization, dropout, or evaluation).
+        self._rng = random.Random(self.seed)
+        self._torch_rng = torch.Generator(device="cpu")
+        self._torch_rng.manual_seed(self.seed)
+
+        # Round-robin interleaving cursor across corpora for exact resumption
+        self._rr_corpus_idx = 0
+        self._rr_sub_idx = 0
+        self._syn_slot_emitted = False
+        self._exhausted_corpora: Set[str] = set()
+
         # Corpus Tracking State
         self.corpus_seq_counts: Dict[str, int] = {"synthetic": 0}
         self.corpus_non_pad_tokens: Dict[str, int] = {"synthetic": 0}
@@ -218,6 +306,7 @@ class ArisDataPipelineV2(IterableDataset):
         self.corpus_cursors: Dict[str, Dict[str, int]] = {}
         self.corpus_row_counts: Dict[str, int] = {}
         self.total_sequences_yielded = 0
+        self.total_packed_sequences_yielded = 0
         self.total_dropped_sequences = 0
         self.total_decontaminated_sequences = 0
         self._has_saved_state = False
@@ -272,6 +361,13 @@ class ArisDataPipelineV2(IterableDataset):
                         pass
             if total_rows > 0:
                 self.corpus_row_counts[corpus] = total_rows
+        # Aggregate smoltalk_* sub-corpora row counts under the combined schedule key 'smoltalk'
+        smol_total = sum(
+            self.corpus_row_counts.get(k, 0)
+            for k in ("smoltalk_everyday", "smoltalk_magpie", "smoltalk_openhermes", "smoltalk_numina")
+        )
+        if smol_total > 0:
+            self.corpus_row_counts["smoltalk"] = smol_total
 
     def check_13gram_contamination(self, *texts: str) -> bool:
         """Returns True if any 13-word window across provided texts overlaps with held-out benchmark sets."""
@@ -280,7 +376,7 @@ class ArisDataPipelineV2(IterableDataset):
         for text in texts:
             if not text:
                 continue
-            words = text.strip().lower().split()
+            words = _normalize_13gram_words(text)
             if len(words) < 13:
                 continue
             wh = [zlib.crc32(w.encode("utf-8")) for w in words]
@@ -288,6 +384,35 @@ class ArisDataPipelineV2(IterableDataset):
                 if _hash_13gram_ints(wh, i) in self.held_out_13grams:
                     return True
         return False
+
+    def _mask_tool_result_spans(self, asst_toks: List[int]) -> List[int]:
+        """
+        Masks external tool-output tokens inside CLOSED `<|tool_result|> ... <|tool_response|>`
+        spans with `-100` so the model reads real tool outputs as context instead of being
+        trained to memorize/hallucinate sandbox outputs (Search-R1 style). Unclosed `<|tool_result|>`
+        delimiters are left unmasked so terminal `<|im_end|>` stop supervision is never erased.
+        """
+        tr_id = self.tokenizer.get_optional_token_id("<|tool_result|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+        resp_id = self.tokenizer.get_optional_token_id("<|tool_response|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+        if tr_id is None or resp_id is None or tr_id not in asst_toks:
+            return list(asst_toks)
+
+        masked = list(asst_toks)
+        idx = 0
+        n = len(asst_toks)
+        while idx < n:
+            if asst_toks[idx] == tr_id:
+                try:
+                    end_idx = asst_toks.index(resp_id, idx + 1)
+                except ValueError:
+                    # Unclosed `<|tool_result|>`: stop without masking tail / `<|im_end|>`
+                    break
+                for pos in range(idx + 1, end_idx):
+                    masked[pos] = -100
+                idx = end_idx + 1
+            else:
+                idx += 1
+        return masked
 
     def _shrink_context_and_tokenize(
         self,
@@ -298,12 +423,14 @@ class ArisDataPipelineV2(IterableDataset):
         """
         Guarantees that:
         1. Response is 100% complete and ends with <|im_end|>.
-        2. Prompt context is shrunk intelligently if needed.
+        2. Premise/question opening entities are NEVER blind left-truncated.
         3. If prompt+response cannot fit in max_seq_len, the example is safely dropped.
-        4. Supervised targets strictly mask prompt with -100.
+        4. In SFT mode, prompt tokens and external tool-result payloads are masked with -100.
         """
-        asst_text = f"<|im_start|>assistant\n{raw_response}<|im_end|>\n"
-        asst_toks = self.tokenizer.encode(asst_text, add_special_tokens=False)
+        asst_prefix_text = self.tokenizer.generation_prefix("assistant")
+        asst_header_toks = self.tokenizer.encode(asst_prefix_text, add_special_tokens=False)
+        asst_body_toks = self.tokenizer.encode(f"{raw_response}<|im_end|>\n", add_special_tokens=False)
+        asst_toks = asst_header_toks + asst_body_toks
 
         empty_user_toks = self.tokenizer.encode(
             self.tokenizer.format_chat_message("user", ""),
@@ -316,49 +443,36 @@ class ArisDataPipelineV2(IterableDataset):
             return None
 
         max_prompt_tok_budget = self.max_seq_len - len(asst_toks)
-        curr_prompt = raw_prompt
-        user_text = self.tokenizer.format_chat_message("user", curr_prompt)
+        user_text = self.tokenizer.format_chat_message("user", raw_prompt)
         user_toks = self.tokenizer.encode(user_text, add_special_tokens=False)
 
+        # Never blind left-truncate premises: drop overlong samples cleanly to prevent hallucination gradients.
         if len(user_toks) > max_prompt_tok_budget:
-            if "Question:" in curr_prompt:
-                parts = curr_prompt.split("Question:")
-                context_part = parts[0]
-                question_part = "Question:" + parts[1]
-                q_toks = self.tokenizer.encode(question_part, add_special_tokens=False)
-                remaining_ctx_budget = max(0, max_prompt_tok_budget - len(q_toks) - len(empty_user_toks) - 2)
-                shrunk_context = context_part[-int(remaining_ctx_budget * 3.5) :]
-                curr_prompt = f"{shrunk_context}\n{question_part}".strip()
-            else:
-                lines = curr_prompt.splitlines()
-                while len(lines) > 1 and len(user_toks) > max_prompt_tok_budget:
-                    lines.pop(0)
-                    curr_prompt = "\n".join(lines)
-                    user_text = self.tokenizer.format_chat_message("user", curr_prompt)
-                    user_toks = self.tokenizer.encode(user_text, add_special_tokens=False)
-
-            user_text = self.tokenizer.format_chat_message("user", curr_prompt)
-            user_toks = self.tokenizer.encode(user_text, add_special_tokens=False)
-
-            if len(user_toks) > max_prompt_tok_budget:
-                user_toks = user_toks[-max_prompt_tok_budget:]
+            self.total_dropped_sequences += 1
+            return None
 
         full_seq = user_toks + asst_toks
         if len(full_seq) > self.max_seq_len:
             self.total_dropped_sequences += 1
             return None
 
-        if self.im_end_id not in asst_toks:
+        if self.im_end_id not in asst_body_toks:
             self.total_dropped_sequences += 1
             return None
 
-        if self.pretrain_mode:
-            targets = list(full_seq)
-        else:
-            targets = [-100] * len(user_toks) + list(asst_toks)
-        if len(asst_toks) == 0:
+        if len(asst_body_toks) == 0:
             self.total_dropped_sequences += 1
             return None
+
+        # The assistant header ('<|im_start|>assistant\n') is always provided by the PROMPT at
+        # inference time (deliberation.py / eval harness), so in SFT it is masked like the user turn.
+        # Only the reply body (plus its closing <|im_end|>) is supervised. In pretrain mode every
+        # token carries loss except sandbox tool outputs.
+        masked_body = self._mask_tool_result_spans(asst_body_toks)
+        if self.pretrain_mode:
+            targets = list(user_toks) + list(asst_header_toks) + masked_body
+        else:
+            targets = [-100] * (len(user_toks) + len(asst_header_toks)) + masked_body
 
         return torch.tensor(full_seq, dtype=torch.long), torch.tensor(targets, dtype=torch.long)
 
@@ -395,6 +509,8 @@ class ArisDataPipelineV2(IterableDataset):
 
         while cap is None or cur["epoch"] <= cap:
             self.corpus_epochs[corpus] = cur["epoch"]
+            started_at_zero = (cur["file_idx"] == 0 and cur["rg_idx"] == 0 and cur["row_idx"] == 0)
+            epoch_start_draws = cur.get("draws", 0)
             file_order = self._seeded_perm(len(files), corpus, cur["epoch"], "files")
 
             while cur["file_idx"] < len(file_order):
@@ -424,13 +540,41 @@ class ArisDataPipelineV2(IterableDataset):
 
             cur["file_idx"] = 0
             cur["epoch"] += 1
+            if started_at_zero and cur.get("draws", 0) == epoch_start_draws:
+                # Full epoch produced zero valid samples; stop instead of spinning forever at 100% CPU.
+                break
+
+    def _iter_single_turn_rows(
+        self,
+        corpus: str,
+        files: List[Path],
+        columns: Optional[List[str]] = None,
+    ) -> Iterator[Tuple[Dict[str, Any], Dict[str, int]]]:
+        """
+        Row iterator for corpora that produce at most ONE sample per row (GSM8K, MBPP, HotpotQA, SQuAD).
+
+        Cursor contract shared with multi-turn corpora: `turn_idx` = how many parts of the current
+        row were already consumed. A row is marked consumed (`turn_idx = 1`) BEFORE its sample is
+        handed downstream, so a checkpoint taken while the generator is suspended on that yield
+        resumes at the NEXT row instead of re-training the same row after every session restart.
+        """
+        for row, cur in self._iter_parquet_rows(corpus, files, columns=columns):
+            if cur["turn_idx"] > 0:
+                # Already consumed before the checkpoint that we resumed from.
+                continue
+            cur["turn_idx"] = 1
+            yield row, cur
 
     # -----------------------------------------------------------------
     # Manifest-Driven Corpus Iterators
     # -----------------------------------------------------------------
+    def _format_gsm8k_tool_trace(self, answer: str) -> str:
+        """Delegates to the shared module-level formatter so training and evaluation stay identical."""
+        return format_gsm8k_answer(answer, self.tokenizer)
+
     def _iter_gsm8k(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         files = self.corpus_files.get("gsm8k", [])
-        for r, cur in self._iter_parquet_rows("gsm8k", files):
+        for r, cur in self._iter_single_turn_rows("gsm8k", files):
             q = (r.get("question") or "").strip()
             a = (r.get("answer") or "").strip()
             if not q or not a:
@@ -438,15 +582,15 @@ class ArisDataPipelineV2(IterableDataset):
             if self.check_13gram_contamination(q, a):
                 self.total_decontaminated_sequences += 1
                 continue
-            clean_a = re.sub(r"<<.*?>>", "", a).strip()
-            sample = self._shrink_context_and_tokenize(q, clean_a, "gsm8k")
+            tool_a = self._format_gsm8k_tool_trace(a)
+            sample = self._shrink_context_and_tokenize(q, tool_a, "gsm8k")
             if sample:
                 cur["draws"] += 1
                 yield sample
 
     def _iter_mbpp(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         files = self.corpus_files.get("mbpp", [])
-        for r, cur in self._iter_parquet_rows("mbpp", files):
+        for r, cur in self._iter_single_turn_rows("mbpp", files):
             text = (r.get("text") or "").strip()
             code = (r.get("code") or "").strip()
             if not text or not code:
@@ -463,14 +607,14 @@ class ArisDataPipelineV2(IterableDataset):
 
     def _iter_hotpotqa(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         files = self.corpus_files.get("hotpotqa", [])
-        for r, cur in self._iter_parquet_rows("hotpotqa", files):
+        for r, cur in self._iter_single_turn_rows("hotpotqa", files):
             q = (r.get("question") or "").strip()
             ans = (r.get("answer") or "").strip()
             ctx = r.get("context", {})
             supp = r.get("supporting_facts", {})
             if not q or not ans:
                 continue
-            if self.check_13gram_contamination(q, ans):
+            if self.check_13gram_contamination(q, ctx_str, ans):
                 self.total_decontaminated_sequences += 1
                 continue
 
@@ -479,16 +623,21 @@ class ArisDataPipelineV2(IterableDataset):
                 for t, sents in zip(ctx.get("title", []), ctx.get("sentences", [])):
                     title_map[t] = sents
 
-            # Include supporting paragraphs AND sampled distractor paragraphs to prevent oracle shortcuts
+            # Build supporting-fact index map so supporting sentences are NEVER truncated away
             supp_titles: List[str] = []
+            supp_sent_indices: Dict[str, Set[int]] = {}
             seen_supp: Set[str] = set()
             if isinstance(supp, dict):
-                for t in supp.get("title", []):
-                    if t not in seen_supp and t in title_map:
+                s_titles = supp.get("title", [])
+                s_ids = supp.get("sent_id", [])
+                for idx_s, t in enumerate(s_titles):
+                    if t not in title_map:
+                        continue
+                    if t not in seen_supp:
                         supp_titles.append(t)
                         seen_supp.add(t)
-                    if len(supp_titles) >= 3:
-                        break
+                    if idx_s < len(s_ids):
+                        supp_sent_indices.setdefault(t, set()).add(int(s_ids[idx_s]))
 
             distractor_titles = [t for t in title_map.keys() if t not in seen_supp]
             rng = random.Random(f"{self.seed}:hotpot:{cur['epoch']}:{cur['file_idx']}:{cur['rg_idx']}:{cur['row_idx']}")
@@ -496,7 +645,17 @@ class ArisDataPipelineV2(IterableDataset):
             selected_titles = supp_titles + distractor_titles[:2]
             rng.shuffle(selected_titles)
 
-            ctx_parts = [f"[{t}] " + " ".join(title_map[t][:2]) for t in selected_titles]
+            ctx_parts: List[str] = []
+            for t in selected_titles:
+                sents = title_map[t]
+                if t in supp_sent_indices:
+                    keep = set(supp_sent_indices[t])
+                    expanded = sorted(i for i in range(len(sents)) if any(abs(i - k) <= 1 for k in keep))
+                    text_block = " ".join(sents[i].strip() for i in expanded if 0 <= i < len(sents))
+                else:
+                    text_block = " ".join(s.strip() for s in sents[:2])
+                ctx_parts.append(f"[{t}] {text_block}".strip())
+
             ctx_str = "\n".join(ctx_parts)
             p = f"Background Information:\n{ctx_str}\nQuestion: {q}"
             sample = self._shrink_context_and_tokenize(p, ans, "hotpotqa")
@@ -506,20 +665,44 @@ class ArisDataPipelineV2(IterableDataset):
 
     def _iter_squad(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         files = self.corpus_files.get("squad", [])
-        for r, cur in self._iter_parquet_rows("squad", files):
+        has_thought = (
+            hasattr(self.tokenizer, "get_optional_token_id")
+            and self.tokenizer.get_optional_token_id("<|thought|>") is not None
+            and self.tokenizer.get_optional_token_id("<|thought_end|>") is not None
+        )
+        for r, cur in self._iter_single_turn_rows("squad", files):
+            # Answerable/unanswerable emission counters live in the cursor so the <= 25%
+            # abstention ratio survives checkpoint resumption.
+            ans_emitted = cur.get("ans_emitted", 0)
+            unans_emitted = cur.get("unans_emitted", 0)
             q = (r.get("question") or "").strip()
             ctx = (r.get("context") or "").strip()
             ans_list = r.get("answers", {}).get("text", [])
             ans = ans_list[0].strip() if ans_list else ""
-            if not q or not ans:
+            if not q:
                 continue
-            if self.check_13gram_contamination(q, ctx, ans):
+            if not ans:
+                # Cap unanswerable abstention rows at <= 25% of emitted SQuAD samples
+                # to train epistemic calibration without inducing lazy abstention collapse.
+                if (unans_emitted + 1) > max(1, (ans_emitted + 1) // 3):
+                    continue
+                if has_thought:
+                    target_resp = "<|thought|>The provided context does not contain enough evidence to answer this question.<|thought_end|>I cannot determine this from the provided context."
+                else:
+                    target_resp = "I cannot determine this from the provided context."
+            else:
+                target_resp = ans
+            if self.check_13gram_contamination(q, ctx, target_resp):
                 self.total_decontaminated_sequences += 1
                 continue
             p = f"Context:\n{ctx}\n\nQuestion: {q}" if ctx else f"Question: {q}"
-            sample = self._shrink_context_and_tokenize(p, ans, "squad")
+            sample = self._shrink_context_and_tokenize(p, target_resp, "squad")
             if sample:
                 cur["draws"] += 1
+                if ans:
+                    cur["ans_emitted"] = ans_emitted + 1
+                else:
+                    cur["unans_emitted"] = unans_emitted + 1
                 yield sample
 
     def _iter_dolly(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
@@ -531,6 +714,8 @@ class ArisDataPipelineV2(IterableDataset):
 
         while cap is None or cur["epoch"] <= cap:
             self.corpus_epochs["dolly"] = cur["epoch"]
+            started_at_zero = (cur["file_idx"] == 0 and cur["row_idx"] == 0)
+            epoch_start_draws = cur.get("draws", 0)
             file_order = self._seeded_perm(len(files), "dolly", cur["epoch"], "files")
 
             while cur["file_idx"] < len(file_order):
@@ -549,7 +734,7 @@ class ArisDataPipelineV2(IterableDataset):
                         continue
                     if is_held_out_by_hash(inst, split_pct=1):
                         continue
-                    if self.check_13gram_contamination(inst, resp):
+                    if self.check_13gram_contamination(inst, ctx, resp):
                         self.total_decontaminated_sequences += 1
                         continue
                     p = f"Context:\n{ctx}\n\nInstruction: {inst}" if ctx else inst
@@ -563,6 +748,8 @@ class ArisDataPipelineV2(IterableDataset):
 
             cur["file_idx"] = 0
             cur["epoch"] += 1
+            if started_at_zero and cur.get("draws", 0) == epoch_start_draws:
+                break
 
     def _iter_multiturn_parquet(
         self,
@@ -571,6 +758,8 @@ class ArisDataPipelineV2(IterableDataset):
         apply_hash_carveout: bool,
     ) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         for row, cur in self._iter_parquet_rows(corpus, files, columns=["messages"]):
+            if cur["turn_idx"] == 0:
+                cur["rows_consumed"] = cur.get("rows_consumed", 0) + 1
             d = row.get("messages")
             if not d or len(d) < 2:
                 continue
@@ -606,32 +795,55 @@ class ArisDataPipelineV2(IterableDataset):
 
     def _get_or_extract_ud_train_files(self, archive_path: Path) -> List[Path]:
         """
-        Extracts *-train.conllu files once into a writable cache directory so resumes
-        never re-decompress the 550 MB .tar.gz archive from byte 0.
+        Extracts *-train.conllu files once into a writable cache directory fingerprinted
+        by the source archive's (name, size, mtime_ns) so resumes stay fast without reusing
+        stale extractions from a different archive.
         """
+        st = archive_path.stat()
+        archive_fp = f"{archive_path.name}:{st.st_size}:{st.st_mtime_ns}"
         cache_root = _pick_writable_cache_dir(BASE_DIR / "models", self.data_dir) / "ud_train_cache"
         done_marker = cache_root / ".ud_extracted"
         if done_marker.exists():
-            cached = sorted(cache_root.glob("*-train.conllu"))
-            if cached:
-                return cached
+            try:
+                marker_data = json.loads(done_marker.read_text(encoding="utf-8"))
+                if marker_data.get("fingerprint") == archive_fp:
+                    cached = sorted(cache_root.glob("*-train.conllu"))
+                    if cached:
+                        if marker_data.get("sentence_count"):
+                            self.corpus_row_counts["ud"] = int(marker_data["sentence_count"])
+                        return cached
+            except Exception:
+                pass
 
         cache_root.mkdir(parents=True, exist_ok=True)
+        for old_file in cache_root.glob("*-train.conllu"):
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
         extracted: List[Path] = []
+        sentence_count = 0
         with tarfile.open(archive_path, "r:gz") as tar:
             for idx, m in enumerate(tar.getmembers()):
                 if m.isfile() and m.name.endswith("-train.conllu"):
                     f = tar.extractfile(m)
                     if not f:
                         continue
+                    data = f.read()
+                    sentence_count += data.replace(b"\r\n", b"\n").count(b"\n\n")
                     safe_name = f"{idx:04d}_{Path(m.name).name}"
                     dest = cache_root / safe_name
                     tmp_dest = dest.with_name(f"{safe_name}.tmp")
                     with open(tmp_dest, "wb") as out:
-                        out.write(f.read())
+                        out.write(data)
                     os.replace(tmp_dest, dest)
                     extracted.append(dest)
-        done_marker.write_text(str(len(extracted)), encoding="utf-8")
+        if sentence_count > 0:
+            self.corpus_row_counts["ud"] = sentence_count
+        done_marker.write_text(
+            json.dumps({"fingerprint": archive_fp, "file_count": len(extracted), "sentence_count": sentence_count}),
+            encoding="utf-8",
+        )
         return sorted(extracted)
 
     def _iter_ud(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
@@ -647,6 +859,8 @@ class ArisDataPipelineV2(IterableDataset):
 
         while cap is None or cur["epoch"] <= cap:
             self.corpus_epochs["ud"] = cur["epoch"]
+            started_at_zero = (cur["member_idx"] == 0 and cur["item_idx"] == 0)
+            epoch_start_draws = cur.get("draws", 0)
             while cur["member_idx"] < len(conllu_files):
                 fpath = conllu_files[cur["member_idx"]]
                 with open(fpath, "r", encoding="utf-8", errors="replace") as fl:
@@ -666,19 +880,22 @@ class ArisDataPipelineV2(IterableDataset):
                 cur["member_idx"] += 1
             cur["member_idx"] = 0
             cur["epoch"] += 1
+            if started_at_zero and cur.get("draws", 0) == epoch_start_draws:
+                break
 
     # -----------------------------------------------------------------
     # Interleaved Stream with Budget-Paced Epoch Caps & O(1) Resume
     # -----------------------------------------------------------------
     def _apply_saved_resume_state(self) -> None:
-        """Restores exact token metrics and RNG states from checkpoint upon resuming."""
+        """Restores exact token metrics and pipeline-local RNG states once from checkpoint upon resuming."""
+        self._has_saved_state = False
         if hasattr(self, "_saved_synthetic_tokens"):
             self.synthetic_tokens_yielded = self._saved_synthetic_tokens
         if hasattr(self, "_saved_total_tokens"):
             self.total_tokens_yielded = self._saved_total_tokens
         if hasattr(self, "_saved_rng_state") and self._saved_rng_state is not None:
             try:
-                random.setstate(self._saved_rng_state)
+                self._rng.setstate(self._saved_rng_state)
             except Exception:
                 pass
         if hasattr(self, "_saved_synthetic_rng_state") and self._saved_synthetic_rng_state is not None:
@@ -691,7 +908,7 @@ class ArisDataPipelineV2(IterableDataset):
                 t_state = self._saved_torch_state
                 if isinstance(t_state, torch.Tensor):
                     t_state = t_state.to(device="cpu", dtype=torch.uint8)
-                torch.set_rng_state(t_state)
+                self._torch_rng.set_state(t_state)
             except Exception:
                 pass
 
@@ -707,56 +924,81 @@ class ArisDataPipelineV2(IterableDataset):
         if row_count <= 0:
             return False
         max_draws = cap * row_count
-        draws = self.corpus_cursors.get(corpus, {}).get("draws", 0)
-        if draws >= max_draws:
+        cur = self.corpus_cursors.get(corpus, {})
+        # For multi-turn corpora (ultrachat, smoltalk), pace by consumed rows rather than emitted turn-pairs.
+        consumed = cur.get("rows_consumed") if corpus in ("ultrachat", "smoltalk") else cur.get("draws", 0)
+        if consumed is None:
+            consumed = cur.get("draws", 0)
+        if consumed >= max_draws:
             return True
-        progress = min(1.0, self.total_sequences_yielded / max(1, self.total_target_sequences))
+        progress_count = self.total_packed_sequences_yielded if self.pack_sequences else self.total_sequences_yielded
+        progress = min(1.0, progress_count / max(1, self.total_target_sequences))
         expected_draws = max(1.0, max_draws * progress)
-        return draws > expected_draws
+        return consumed > expected_draws
 
-    def _iter_raw_sequences(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+    def _iter_raw_sequences_with_docs(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         if self._has_saved_state:
             self._apply_saved_resume_state()
         else:
-            random.seed(self.seed)
-            torch.manual_seed(self.seed)
+            self._rng = random.Random(self.seed)
+            self._torch_rng = torch.Generator(device="cpu")
+            self._torch_rng.manual_seed(self.seed)
             self.synthetic_gen = SyntheticStreamGenerator(seed=self.seed + 1337)
             self.synthetic_tokens_yielded = 0
             self.total_tokens_yielded = 0
+            self.total_packed_sequences_yielded = 0
+            self._rr_corpus_idx = 0
+            self._rr_sub_idx = 0
+            self._syn_slot_emitted = False
+            self._exhausted_corpora = set()
 
-        iter_map = {
-            "squad": (self._iter_squad(), 2),
-            "dolly": (self._iter_dolly(), 2),
-            "smoltalk": (self._iter_smoltalk(), 2),
-            "ultrachat": (self._iter_ultrachat(), 2),
-            "hotpotqa": (self._iter_hotpotqa(), 1),
-            "gsm8k": (self._iter_gsm8k(), 2),
-            "mbpp": (self._iter_mbpp(), 2),
-            "ud": (self._iter_ud(), 1),
-        }
-        exhausted: Set[str] = set()
+        iter_schedule = [
+            ("squad", self._iter_squad(), 2),
+            ("dolly", self._iter_dolly(), 2),
+            ("smoltalk", self._iter_smoltalk(), 2),
+            ("ultrachat", self._iter_ultrachat(), 2),
+            ("hotpotqa", self._iter_hotpotqa(), 1),
+            ("gsm8k", self._iter_gsm8k(), 2),
+            ("mbpp", self._iter_mbpp(), 2),
+            ("ud", self._iter_ud(), 1),
+        ]
+        n_corpora = len(iter_schedule)
+        exhausted = self._exhausted_corpora
         bypass_pacing = False
 
-        while len(exhausted) < len(iter_map):
+        while len(exhausted) < n_corpora:
             active_yields = 0
-            for corpus, (it, count) in iter_map.items():
+            start_c_idx = self._rr_corpus_idx % n_corpora if n_corpora > 0 else 0
+            for step_offset in range(n_corpora):
+                c_idx = (start_c_idx + step_offset) % n_corpora
+                corpus, it, count = iter_schedule[c_idx]
+                start_sub = self._rr_sub_idx if step_offset == 0 else 0
+                self._rr_corpus_idx = c_idx
                 if corpus in exhausted:
+                    self._rr_sub_idx = 0
+                    self._syn_slot_emitted = False
                     continue
                 if not bypass_pacing and self._should_pace_defer(corpus):
+                    self._rr_sub_idx = 0
+                    self._syn_slot_emitted = False
                     continue
-                for _ in range(count):
+                for sub_idx in range(start_sub, count):
                     if not bypass_pacing and self._should_pace_defer(corpus):
+                        self._rr_sub_idx = 0
+                        self._syn_slot_emitted = False
                         break
                     if (
-                        self.total_tokens_yielded >= 3000
+                        not self._syn_slot_emitted
+                        and self.total_tokens_yielded >= 3000
                         and (self.synthetic_tokens_yielded / self.total_tokens_yielded) < self.synthetic_rate
                     ):
-                        p_inps, p_tgts = self.synthetic_gen.pack_synthetic_sequence(
+                        p_inps, p_tgts, p_docs = self.synthetic_gen.pack_synthetic_with_doc_ids(
                             self.tokenizer, self.max_seq_len, pretrain_mode=self.pretrain_mode
                         )
                         if p_inps:
                             s_inp = torch.tensor(p_inps, dtype=torch.long)
                             s_tgt = torch.tensor(p_tgts, dtype=torch.long)
+                            s_doc = torch.tensor(p_docs, dtype=torch.long)
                             active_yields += 1
                             tok_len = len(s_inp)
                             self.synthetic_tokens_yielded += tok_len
@@ -767,8 +1009,13 @@ class ArisDataPipelineV2(IterableDataset):
                             self.corpus_sup_tokens["synthetic"] = self.corpus_sup_tokens.get("synthetic", 0) + int(
                                 (s_tgt != -100).sum().item()
                             )
-                            yield s_inp, s_tgt
+                            # Mark synthetic emitted for this slot so resuming advances straight to real draw
+                            self._rr_corpus_idx = c_idx
+                            self._rr_sub_idx = sub_idx
+                            self._syn_slot_emitted = True
+                            yield s_inp, s_tgt, s_doc
 
+                    self._syn_slot_emitted = False
                     try:
                         inp, tgt = next(it)
                         active_yields += 1
@@ -779,75 +1026,130 @@ class ArisDataPipelineV2(IterableDataset):
                         sup = int((tgt != -100).sum().item())
                         self.corpus_non_pad_tokens[corpus] = self.corpus_non_pad_tokens.get(corpus, 0) + non_pad
                         self.corpus_sup_tokens[corpus] = self.corpus_sup_tokens.get(corpus, 0) + sup
-                        yield inp, tgt
+                        if sub_idx + 1 < count:
+                            self._rr_corpus_idx = c_idx
+                            self._rr_sub_idx = sub_idx + 1
+                        else:
+                            self._rr_corpus_idx = (c_idx + 1) % n_corpora
+                            self._rr_sub_idx = 0
+                        yield inp, tgt, torch.zeros(non_pad, dtype=torch.long)
                     except StopIteration:
                         exhausted.add(corpus)
+                        self._rr_corpus_idx = (c_idx + 1) % n_corpora
+                        self._rr_sub_idx = 0
                         break
+                else:
+                    self._rr_corpus_idx = (c_idx + 1) % n_corpora
+                    self._rr_sub_idx = 0
+                    self._syn_slot_emitted = False
 
             bypass_pacing = False
             if active_yields == 0:
-                uncapped_left = [c for c in iter_map if c not in exhausted and c not in self.epoch_caps]
+                uncapped_left = [c for c, _, _ in iter_schedule if c not in exhausted and c not in self.epoch_caps]
                 if uncapped_left:
                     break
-                # Only capped corpora remain: allow them to drain up to their epoch_cap
-                remaining_capped = [
-                    c for c in iter_map
-                    if c not in exhausted
-                    and self.corpus_cursors.get(c, {}).get("draws", 0)
-                    < self.epoch_caps.get(c, 0) * self.corpus_row_counts.get(c, 0)
-                ]
+                remaining_capped = []
+                for c, _, _ in iter_schedule:
+                    if c in exhausted:
+                        continue
+                    cur = self.corpus_cursors.get(c, {})
+                    prog = cur.get("rows_consumed") if c in ("ultrachat", "smoltalk") else cur.get("draws", 0)
+                    if prog is None:
+                        prog = cur.get("draws", 0)
+                    if prog < self.epoch_caps.get(c, 0) * self.corpus_row_counts.get(c, 0):
+                        remaining_capped.append(c)
                 if not remaining_capped:
                     break
                 bypass_pacing = True
 
-    def __iter__(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+    def _iter_raw_sequences(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+        for inp, tgt, _ in self._iter_raw_sequences_with_docs():
+            yield inp, tgt
+
+    def iter_packed_with_doc_ids(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
-        Yields sequences up to `max_seq_len`. When `pack_sequences=True`, concatenates
-        multiple short real-corpus sequences into dense `max_seq_len` blocks to eliminate
-        ~75-85% <|pad|> compute waste while preserving O(1) cursor & carry resumption.
+        Yields (input_ids, target_ids, doc_ids) where every packed document AND every packed
+        synthetic Q&A example receives a strictly unique integer doc_id so ArisLM applies
+        exact block-diagonal attention isolation and reset RoPE positions.
         """
-        raw_iter = self._iter_raw_sequences()
+        raw_iter = self._iter_raw_sequences_with_docs()
         if not self.pack_sequences:
-            yield from raw_iter
+            for inp, tgt, doc_ids in raw_iter:
+                self.total_packed_sequences_yielded += 1
+                yield inp, tgt, doc_ids
             return
 
         buf_inps: List[torch.Tensor] = []
         buf_tgts: List[torch.Tensor] = []
+        buf_docs: List[torch.Tensor] = []
         buf_len = 0
+        next_doc_id = 0
+
+        def _unpack_carry(carry):
+            if len(carry) == 3:
+                return carry[0], carry[1], carry[2]
+            c_i, c_t = carry
+            return c_i, c_t, torch.zeros(len(c_i), dtype=torch.long)
+
+        def _append_segment(seg_inp: torch.Tensor, seg_tgt: torch.Tensor, seg_doc: torch.Tensor, is_first: bool) -> None:
+            nonlocal buf_len, next_doc_id
+            if not is_first and len(seg_tgt) > 0:
+                seg_tgt = seg_tgt.clone()
+                seg_tgt[0] = -100
+            shifted_doc = seg_doc + next_doc_id
+            next_doc_id = int(shifted_doc.max().item()) + 1 if len(shifted_doc) > 0 else next_doc_id
+            buf_inps.append(seg_inp)
+            buf_tgts.append(seg_tgt)
+            buf_docs.append(shifted_doc)
+            buf_len += len(seg_inp)
 
         if self._pack_carry is not None:
-            c_inp, c_tgt = self._pack_carry
+            c_inp, c_tgt, c_doc = _unpack_carry(self._pack_carry)
             self._pack_carry = None
-            buf_inps.append(c_inp)
-            buf_tgts.append(c_tgt)
-            buf_len = len(c_inp)
+            _append_segment(c_inp, c_tgt, c_doc, is_first=True)
 
-        for inp, tgt in raw_iter:
+        for inp, tgt, doc_ids in raw_iter:
             seq_len = len(inp)
             if buf_len > 0 and buf_len + seq_len > self.max_seq_len:
-                self._pack_carry = (inp, tgt)
-                yield torch.cat(buf_inps, dim=0), torch.cat(buf_tgts, dim=0)
+                self._pack_carry = (inp, tgt, doc_ids)
+                self.total_packed_sequences_yielded += 1
+                yield torch.cat(buf_inps, dim=0), torch.cat(buf_tgts, dim=0), torch.cat(buf_docs, dim=0)
                 buf_inps = []
                 buf_tgts = []
+                buf_docs = []
                 buf_len = 0
+                next_doc_id = 0
                 if self._pack_carry is not None:
-                    c_inp, c_tgt = self._pack_carry
+                    c_inp, c_tgt, c_doc = _unpack_carry(self._pack_carry)
                     self._pack_carry = None
-                    buf_inps.append(c_inp)
-                    buf_tgts.append(c_tgt)
-                    buf_len = len(c_inp)
+                    _append_segment(c_inp, c_tgt, c_doc, is_first=True)
             else:
-                buf_inps.append(inp)
-                buf_tgts.append(tgt)
-                buf_len += seq_len
+                _append_segment(inp, tgt, doc_ids, is_first=(buf_len == 0))
                 if buf_len >= self.max_seq_len:
-                    yield torch.cat(buf_inps, dim=0)[: self.max_seq_len], torch.cat(buf_tgts, dim=0)[: self.max_seq_len]
+                    self.total_packed_sequences_yielded += 1
+                    yield (
+                        torch.cat(buf_inps, dim=0)[: self.max_seq_len],
+                        torch.cat(buf_tgts, dim=0)[: self.max_seq_len],
+                        torch.cat(buf_docs, dim=0)[: self.max_seq_len],
+                    )
                     buf_inps = []
                     buf_tgts = []
+                    buf_docs = []
                     buf_len = 0
+                    next_doc_id = 0
 
         if buf_len > 0:
-            yield torch.cat(buf_inps, dim=0), torch.cat(buf_tgts, dim=0)
+            self.total_packed_sequences_yielded += 1
+            yield torch.cat(buf_inps, dim=0), torch.cat(buf_tgts, dim=0), torch.cat(buf_docs, dim=0)
+
+    def __iter__(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Backward-compatible iterator yielding (input_ids, target_ids).
+        Stores the matching `doc_ids` tensor on `self.last_doc_ids`.
+        """
+        for inp, tgt, doc_ids in self.iter_packed_with_doc_ids():
+            self.last_doc_ids = doc_ids
+            yield inp, tgt
 
     # -----------------------------------------------------------------
     # Checkpoint State Serialization (O(1) Continuous Resumption)
@@ -856,9 +1158,10 @@ class ArisDataPipelineV2(IterableDataset):
         """Serializes exact pipeline cursors, pack carry, progress, and RNG state for O(1) resumption."""
         pack_carry_ser = None
         if self._pack_carry is not None:
-            pack_carry_ser = (self._pack_carry[0].cpu(), self._pack_carry[1].cpu())
+            pack_carry_ser = tuple(t.cpu() for t in self._pack_carry)
         return {
             "total_sequences_yielded": self.total_sequences_yielded,
+            "total_packed_sequences_yielded": self.total_packed_sequences_yielded,
             "synthetic_tokens_yielded": self.synthetic_tokens_yielded,
             "total_tokens_yielded": self.total_tokens_yielded,
             "total_dropped_sequences": self.total_dropped_sequences,
@@ -869,9 +1172,13 @@ class ArisDataPipelineV2(IterableDataset):
             "corpus_epochs": dict(self.corpus_epochs),
             "corpus_cursors": {k: dict(v) for k, v in self.corpus_cursors.items()},
             "pack_carry": pack_carry_ser,
-            "random_state": random.getstate(),
+            "rr_corpus_idx": self._rr_corpus_idx,
+            "rr_sub_idx": self._rr_sub_idx,
+            "syn_slot_emitted": self._syn_slot_emitted,
+            "exhausted_corpora": sorted(self._exhausted_corpora),
+            "random_state": self._rng.getstate(),
             "synthetic_rng_state": self.synthetic_gen.rng.getstate(),
-            "torch_rng_state": torch.get_rng_state(),
+            "torch_rng_state": self._torch_rng.get_state(),
         }
 
     def set_state(self, state: Dict[str, Any]) -> None:
@@ -886,6 +1193,7 @@ class ArisDataPipelineV2(IterableDataset):
             raw_t_state = raw_t_state.to(device="cpu", dtype=torch.uint8)
         self._saved_torch_state = raw_t_state
         self.total_sequences_yielded = state.get("total_sequences_yielded", 0)
+        self.total_packed_sequences_yielded = state.get("total_packed_sequences_yielded", self.total_sequences_yielded)
         self.total_dropped_sequences = state.get("total_dropped_sequences", 0)
         self.total_decontaminated_sequences = state.get("total_decontaminated_sequences", 0)
         self.corpus_seq_counts = dict(state.get("corpus_seq_counts", {}))
@@ -894,3 +1202,7 @@ class ArisDataPipelineV2(IterableDataset):
         self.corpus_epochs = dict(state.get("corpus_epochs", {}))
         self.corpus_cursors = {k: dict(v) for k, v in state.get("corpus_cursors", {}).items()}
         self._pack_carry = state.get("pack_carry")
+        self._rr_corpus_idx = int(state.get("rr_corpus_idx", 0))
+        self._rr_sub_idx = int(state.get("rr_sub_idx", 0))
+        self._syn_slot_emitted = bool(state.get("syn_slot_emitted", False))
+        self._exhausted_corpora = set(state.get("exhausted_corpora", []))

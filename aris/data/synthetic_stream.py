@@ -258,12 +258,11 @@ class SyntheticStreamGenerator:
             num_pairs = self.rng.randint(2, 6)
             keys = self.rng.sample(TRAIN_KEYS, num_pairs)
             vals = []
-            has_open = False
+            val_open_flags = []
             for _ in range(num_pairs):
                 v, is_op = self._sample_target_value()
                 vals.append(v)
-                if is_op:
-                    has_open = True
+                val_open_flags.append(is_op)
 
             delim = self.rng.choice(TRAIN_DELIMITERS)
             pairs_str = delim.join(f"{k}: {v}" for k, v in zip(keys, vals))
@@ -271,7 +270,7 @@ class SyntheticStreamGenerator:
             q_idx = self.rng.randint(0, num_pairs - 1)
             kq = keys[q_idx]
             vq = vals[q_idx]
-            is_target_open = (vq not in TRAIN_VALUES)
+            is_target_open = val_open_flags[q_idx]
 
             tpl_prompt, tpl_resp = self.rng.choice(TRAIN_KV_TEMPLATES)
             prompt = tpl_prompt.format(pairs=pairs_str, kq=kq)
@@ -323,6 +322,8 @@ class SyntheticStreamGenerator:
         appear verbatim in the prompt.
         Returns: (user_prompt, target_value, in_context_distractors)
         """
+        if isinstance(template_idx, bool) or not isinstance(template_idx, int):
+            raise ValueError(f"Invalid held-out template_idx={template_idx!r}; expected int 0, 1, 2, or 3.")
         if template_idx == 0:
             # H1: 3 entities with planets in context
             n1, n2, n3 = self.rng.sample(HELD_OUT_NAMES, 3)
@@ -370,7 +371,7 @@ class SyntheticStreamGenerator:
             resp = tpl_resp.format(target_s=target_s)
             return prompt, resp, distractors
 
-        else:
+        elif template_idx == 3:
             # H4: Held-out KV Association archive (3 pairs in prompt)
             k1, k2, k3 = self.rng.sample(HELD_OUT_KEYS, 3)
             v1, v2, v3 = self.rng.sample(HELD_OUT_VALUES, 3)
@@ -385,6 +386,74 @@ class SyntheticStreamGenerator:
             prompt = tpl_prompt.format(k1=k1, v1=v1, k2=k2, v2=v2, k3=k3, v3=v3, target_k=target_k)
             resp = tpl_resp.format(target_v=target_v)
             return prompt, resp, distractors
+        else:
+            raise ValueError(f"Invalid held-out template_idx={template_idx!r}; expected 0, 1, 2, or 3.")
+
+    def pack_synthetic_with_doc_ids(
+        self,
+        tokenizer: Any,
+        max_seq_len: int = 1024,
+        pretrain_mode: bool = False,
+    ) -> Tuple[List[int], List[int], List[int]]:
+        """
+        Packs several synthetic Q&A examples into a single sequence up to `max_seq_len` along with
+        per-example `doc_ids` so ArisLM enforces exact block-diagonal attention isolation and
+        reset RoPE positions across unrelated synthetic examples.
+        - Never blind left-truncates an overlong prompt (drops and resamples instead).
+        - In SFT mode (`pretrain_mode=False`), user tokens and `<|im_start|>assistant\n` headers are `-100`.
+        - In pretrain mode (`pretrain_mode=True`), every packed 2nd+ example masks its first token (`tgt[0] = -100`)
+          so the end of example `i` is never trained to predict the start of unrelated example `i+1`.
+        """
+        all_input_ids: List[int] = []
+        all_target_ids: List[int] = []
+        all_doc_ids: List[int] = []
+        next_doc_id = 0
+
+        asst_header_text = (
+            tokenizer.generation_prefix("assistant")
+            if hasattr(tokenizer, "generation_prefix")
+            else "<|im_start|>assistant\n"
+        )
+        asst_header_toks = tokenizer.encode(asst_header_text, add_special_tokens=False)
+
+        attempts = 0
+        max_attempts = max(32, max_seq_len)
+        while len(all_input_ids) < max_seq_len and attempts < max_attempts:
+            attempts += 1
+            prompt, answer, _ = self.generate_training_sample()
+            user_text = (
+                tokenizer.format_chat_message("user", prompt)
+                if hasattr(tokenizer, "format_chat_message")
+                else f"<|im_start|>user\n{prompt}<|im_end|>\n"
+            )
+            asst_body_toks = tokenizer.encode(f"{answer}<|im_end|>\n", add_special_tokens=False)
+            user_toks = tokenizer.encode(user_text, add_special_tokens=False)
+            asst_toks = asst_header_toks + asst_body_toks
+
+            pair_len = len(user_toks) + len(asst_toks)
+            if pair_len > max_seq_len:
+                continue
+            if len(all_input_ids) + pair_len > max_seq_len:
+                if len(all_input_ids) == 0:
+                    continue
+                break
+
+            is_subsequent_pair = len(all_input_ids) > 0
+            all_input_ids.extend(user_toks + asst_toks)
+            all_doc_ids.extend([next_doc_id] * pair_len)
+            next_doc_id += 1
+            if pretrain_mode:
+                pair_tgts = list(user_toks + asst_toks)
+                if is_subsequent_pair and pair_tgts:
+                    pair_tgts[0] = -100
+                all_target_ids.extend(pair_tgts)
+            else:
+                all_target_ids.extend([-100] * (len(user_toks) + len(asst_header_toks)) + list(asst_body_toks))
+
+            if max_seq_len - len(all_input_ids) < 20:
+                break
+
+        return all_input_ids, all_target_ids, all_doc_ids
 
     def pack_synthetic_sequence(
         self,
@@ -392,41 +461,10 @@ class SyntheticStreamGenerator:
         max_seq_len: int = 1024,
         pretrain_mode: bool = False,
     ) -> Tuple[List[int], List[int]]:
-        """
-        Packs several synthetic Q&A examples into a single sequence up to max_seq_len.
-        In SFT mode (pretrain_mode=False), prompt tokens are masked with -100.
-        In pretrain mode (pretrain_mode=True), all tokens carry next-token loss.
-        """
-        all_input_ids: List[int] = []
-        all_target_ids: List[int] = []
-
-        # Pack examples until reaching budget
-        while len(all_input_ids) < max_seq_len - 30:
-            prompt, answer, _ = self.generate_training_sample()
-            # ChatML formatting matching ArisDataPipelineV2 (no artificial leading space)
-            user_text = f"<|im_start|>user\n{prompt}<|im_end|>\n"
-            asst_text = f"<|im_start|>assistant\n{answer}<|im_end|>\n"
-
-            user_toks = tokenizer.encode(user_text, add_special_tokens=False)
-            asst_toks = tokenizer.encode(asst_text, add_special_tokens=False)
-
-            pair_len = len(user_toks) + len(asst_toks)
-            if len(all_input_ids) + pair_len > max_seq_len:
-                if len(all_input_ids) == 0:
-                    # Single pair exceeds max_seq_len (truncate prompt)
-                    allowed_prompt = max_seq_len - len(asst_toks)
-                    user_toks = user_toks[-allowed_prompt:]
-                    all_input_ids.extend(user_toks + asst_toks)
-                    if pretrain_mode:
-                        all_target_ids.extend(user_toks + asst_toks)
-                    else:
-                        all_target_ids.extend([-100] * len(user_toks) + asst_toks)
-                break
-
-            all_input_ids.extend(user_toks + asst_toks)
-            if pretrain_mode:
-                all_target_ids.extend(user_toks + asst_toks)
-            else:
-                all_target_ids.extend([-100] * len(user_toks) + asst_toks)
-
-        return all_input_ids, all_target_ids
+        """Backward-compatible wrapper returning (input_ids, target_ids)."""
+        inps, tgts, _ = self.pack_synthetic_with_doc_ids(
+            tokenizer=tokenizer,
+            max_seq_len=max_seq_len,
+            pretrain_mode=pretrain_mode,
+        )
+        return inps, tgts

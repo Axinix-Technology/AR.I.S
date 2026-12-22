@@ -109,6 +109,8 @@ class _AsyncStepPrefetcher:
         queue_size: int = 3,
         async_prefetch: Optional[bool] = None,
     ):
+        if save_every < 1:
+            raise ValueError(f"save_every must be >= 1, got {save_every}")
         self.pipeline = pipeline
         self.start_step = start_step
         self.total_steps = total_steps
@@ -128,7 +130,12 @@ class _AsyncStepPrefetcher:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
         else:
-            self._sync_iter = iter(self.pipeline)
+            self._sync_iter = self._make_iter()
+
+    def _make_iter(self):
+        if hasattr(self.pipeline, "iter_packed_with_doc_ids"):
+            return self.pipeline.iter_packed_with_doc_ids()
+        return iter(self.pipeline)
 
     def _build_step(self, step: int, data_iter):
         micro_batches = []
@@ -136,30 +143,44 @@ class _AsyncStepPrefetcher:
         for _ in range(self.accum_steps):
             padded_inputs = []
             padded_targets = []
+            padded_doc_ids = []
             for _ in range(self.batch_size):
                 try:
-                    inp_t, tgt_t = next(data_iter)
+                    item = next(data_iter)
                 except StopIteration:
-                    data_iter = iter(self.pipeline)
-                    inp_t, tgt_t = next(data_iter)
+                    data_iter = self._make_iter()
+                    try:
+                        item = next(data_iter)
+                    except StopIteration:
+                        return None, data_iter
+                if len(item) == 3:
+                    inp_t, tgt_t, doc_t = item
+                else:
+                    inp_t, tgt_t = item
+                    doc_t = torch.zeros(len(inp_t), dtype=torch.long)
                 cur_len = len(inp_t)
                 step_non_pad += min(cur_len, self.max_seq_len)
                 if cur_len < self.max_seq_len:
                     pad_len = self.max_seq_len - cur_len
                     p_inp = torch.cat([inp_t, torch.full((pad_len,), self.pad_id, dtype=torch.long)])
                     p_tgt = torch.cat([tgt_t, torch.full((pad_len,), -100, dtype=torch.long)])
+                    p_doc = torch.cat([doc_t, torch.full((pad_len,), -1, dtype=torch.long)])
                 else:
                     p_inp = inp_t[: self.max_seq_len]
                     p_tgt = tgt_t[: self.max_seq_len]
+                    p_doc = doc_t[: self.max_seq_len]
                 padded_inputs.append(p_inp)
                 padded_targets.append(p_tgt)
+                padded_doc_ids.append(p_doc)
 
             x_cpu = torch.stack(padded_inputs)
             y_cpu = torch.stack(padded_targets)
+            d_cpu = torch.stack(padded_doc_ids)
             if self.pin_memory:
                 x_cpu = x_cpu.pin_memory()
                 y_cpu = y_cpu.pin_memory()
-            micro_batches.append((x_cpu, y_cpu))
+                d_cpu = d_cpu.pin_memory()
+            micro_batches.append((x_cpu, y_cpu, d_cpu))
 
         is_save_step = ((step + 1) % self.save_every == 0) or ((step + 1) == self.total_steps)
         p_state = self.pipeline.get_state() if is_save_step else None
@@ -167,11 +188,13 @@ class _AsyncStepPrefetcher:
 
     def _run(self) -> None:
         try:
-            data_iter = iter(self.pipeline)
+            data_iter = self._make_iter()
             for step in range(self.start_step, self.total_steps):
                 if self._stop_event.is_set():
                     return
                 payload, data_iter = self._build_step(step, data_iter)
+                if payload is None:
+                    break
                 while not self._stop_event.is_set():
                     try:
                         self._queue.put(payload, timeout=0.5)
@@ -314,6 +337,7 @@ class ArisTrainer:
         epoch_caps: Optional[Dict[str, int]] = None,
         allow_batch_change: bool = False,
         pretrain: bool = False,
+        max_consecutive_nonfinite_steps: int = 50,
     ) -> Path:
         """
         Executes the proven clean training pipeline across all corpora with AMP bfloat16/float16,
@@ -321,6 +345,10 @@ class ArisTrainer:
         """
         cls._set_windows_sleep_state(True)
         try:
+            if save_every < 1 or log_every < 1:
+                raise ValueError(f"save_every ({save_every}) and log_every ({log_every}) must be >= 1.")
+            if max_consecutive_nonfinite_steps < 1:
+                raise ValueError(f"max_consecutive_nonfinite_steps must be >= 1, got {max_consecutive_nonfinite_steps}")
             print("=" * 105)
             print("AR.I.S UNIFIED TRAINING ENGINE (PROVEN PIPELINE V2)")
             print("=" * 105)
@@ -435,7 +463,10 @@ class ArisTrainer:
                 if candidate.exists():
                     load_source = candidate
                 else:
-                    print(f"Warning: --resume-from path '{resume_from}' not found. Checking {ckpt_path}...")
+                    raise FileNotFoundError(
+                        f"Explicit --resume-from checkpoint not found: '{resume_from}' "
+                        f"(checked '{candidate}'). Refusing silent fallback to fresh random weights."
+                    )
 
             if load_source is None and resume and ckpt_path.exists():
                 load_source = ckpt_path
@@ -443,8 +474,13 @@ class ArisTrainer:
             if load_source and load_source.exists():
                 print(f"Resuming clean training from {load_source}...")
                 ckpt = torch.load(load_source, map_location=device, weights_only=False)
-                ckpt_cfg = ckpt.get("config", {})
-                for key in ("vocab_size", "max_seq_len", "embed_dim", "num_layers"):
+                ckpt_cfg = ArisConfig.checkpoint_config_dict(ckpt)
+                for key in (
+                    "vocab_size", "max_seq_len", "embed_dim", "num_layers",
+                    "num_query_heads", "num_kv_heads", "ff_dim", "rope_theta",
+                    "rms_norm_eps", "tie_word_embeddings",
+                    "pad_token_id", "unk_token_id", "bos_token_id", "eos_token_id",
+                ):
                     if key in ckpt_cfg and ckpt_cfg[key] != getattr(cfg, key):
                         raise ValueError(
                             f"Checkpoint config mismatch on '{key}': checkpoint has {ckpt_cfg[key]}, "
@@ -517,6 +553,14 @@ class ArisTrainer:
             model.train()
             optimizer.zero_grad()
 
+            # FP16 GradScaler bookkeeping:
+            #  - `scaler_initialized` turns True after the first scaler.scale() call (GradScaler creates
+            #    its internal scale tensor lazily there; calling update() before that raises).
+            #  - `consecutive_nonfinite` counts back-to-back skipped steps so a run whose forward pass
+            #    keeps overflowing fails loudly instead of silently skipping forever.
+            scaler_initialized = False
+            consecutive_nonfinite = 0
+
             t_start = time.time()
             step_window_tokens = 0
             step_window_start = time.time()
@@ -547,14 +591,50 @@ class ArisTrainer:
 
                     accum_loss = 0.0
                     non_finite_micro = False
+                    micro_valid_counts = [
+                        int((mb[1][..., 1:] != -100).sum().item()) if mb[1].size(-1) > 1 else 0
+                        for mb in micro_batches
+                    ]
+                    total_valid_tokens = sum(micro_valid_counts)
+                    if total_valid_tokens == 0:
+                        optimizer.zero_grad(set_to_none=True)
+                        print(f"  [Empty Target Guard] Step {step + 1} had 0 valid supervised tokens; skipping optimizer update.")
+                        if (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                            checkpoint_payload = {
+                                "step": step + 1,
+                                "tokens_trained": tokens_trained,
+                                "non_pad_tokens_trained": non_pad_tokens_trained,
+                                "tokens_per_step": tokens_per_step,
+                                "budget_mult": b_mult,
+                                "pretrain_mode": pretrain,
+                                "loss": 0.0,
+                                "config": cfg.__dict__,
+                                "model_config": cfg.__dict__,
+                                "model_state_dict": model.state_dict(),
+                                "optimizer_state_dict": optimizer.state_dict(),
+                                "pipeline_state": step_pipeline_state if step_pipeline_state is not None else pipeline.get_state(),
+                                "rng_state": torch.get_rng_state(),
+                            }
+                            if scaler.is_enabled():
+                                checkpoint_payload["scaler_state_dict"] = scaler.state_dict()
+                            _atomic_torch_save(checkpoint_payload, ckpt_path)
+                            print(f"  [Checkpoint Saved] -> {ckpt_path.name} (Step {step + 1:,}, Empty-target skip)")
+                        continue
 
-                    for micro_step, (x_cpu, y_cpu) in enumerate(micro_batches):
+                    for micro_step, mb in enumerate(micro_batches):
+                        x_cpu, y_cpu = mb[0], mb[1]
+                        d_cpu = mb[2] if len(mb) == 3 else None
+                        mb_valid = micro_valid_counts[micro_step]
+                        if mb_valid == 0:
+                            continue
+                        mb_weight = mb_valid / total_valid_tokens
                         x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
                         y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
+                        d = d_cpu.to(device, non_blocking=(device.type == "cuda")) if d_cpu is not None else None
 
                         with _amp_autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                            _, loss, _ = model(x, targets=y)
-                            loss = loss / accum_steps
+                            _, loss, _ = model(x, targets=y, doc_ids=d)
+                            loss = loss * mb_weight
 
                         if not torch.isfinite(loss):
                             non_finite_micro = True
@@ -564,31 +644,65 @@ class ArisTrainer:
 
                         if use_amp and amp_dtype == torch.float16:
                             scaler.scale(loss).backward()
+                            scaler_initialized = True
                         else:
                             loss.backward()
 
                         accum_loss += loss.item()
-                        step_window_tokens += int((y != -100).sum().item())
+                        step_window_tokens += int(y.numel())
 
                     if non_finite_micro or not math.isfinite(accum_loss):
                         optimizer.zero_grad(set_to_none=True)
-                        if use_amp and amp_dtype == torch.float16:
-                            scaler.update()
+                        consecutive_nonfinite += 1
+                        # A bare scaler.update() here is invalid: no unscale_()/step() ran this iteration,
+                        # so GradScaler has no recorded inf checks and raises AssertionError. Instead we
+                        # explicitly back the loss scale off by GradScaler's own backoff factor.
+                        if scaler.is_enabled() and scaler_initialized:
+                            scaler.update(new_scale=float(scaler.get_scale() * scaler.get_backoff_factor()))
+                        if consecutive_nonfinite >= max_consecutive_nonfinite_steps:
+                            raise RuntimeError(
+                                f"{consecutive_nonfinite} consecutive optimizer steps produced a non-finite loss "
+                                f"(last at step {step + 1}). The forward pass itself is diverging; lowering the "
+                                "loss scale cannot fix this. Inspect LR, data, or precision before resuming "
+                                "from the last saved checkpoint."
+                            )
                         continue
 
-                    tokens_trained += tokens_per_step
-                    non_pad_tokens_trained += step_non_pad
-
+                    step_skipped = False
                     if use_amp and amp_dtype == torch.float16:
+                        prev_scale = float(scaler.get_scale())
                         scaler.unscale_(optimizer)
                         grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+                        grad_is_finite = math.isfinite(float(grad_norm))
                         scaler.step(optimizer)
                         scaler.update()
+                        step_skipped = (not grad_is_finite) or (float(scaler.get_scale()) < prev_scale)
                     else:
                         grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-                        optimizer.step()
+                        grad_is_finite = math.isfinite(float(grad_norm))
+                        if grad_is_finite:
+                            optimizer.step()
+                        else:
+                            step_skipped = True
 
                     optimizer.zero_grad(set_to_none=True)
+
+                    if step_skipped:
+                        consecutive_nonfinite += 1
+                        print(
+                            f"  [Gradient Overflow/NaN Guard] Step {step + 1} skipped by optimizer "
+                            f"(grad_norm={float(grad_norm)} | consecutive={consecutive_nonfinite}/{max_consecutive_nonfinite_steps})."
+                        )
+                        if consecutive_nonfinite >= max_consecutive_nonfinite_steps:
+                            raise RuntimeError(
+                                f"{consecutive_nonfinite} consecutive optimizer steps were skipped due to non-finite "
+                                f"loss or gradients (last at step {step + 1}). Inspect LR, data, or precision before resuming."
+                            )
+                        continue
+
+                    consecutive_nonfinite = 0
+                    tokens_trained += tokens_per_step
+                    non_pad_tokens_trained += step_non_pad
 
                     if (step + 1) % log_every == 0 or (step + 1) == total_steps:
                         now = time.time()
@@ -637,6 +751,7 @@ class ArisTrainer:
                                 "non_pad_tokens_trained": non_pad_tokens_trained,
                                 "tokens_per_step": tokens_per_step,
                                 "budget_mult": b_mult,
+                                "pretrain_mode": pretrain,
                                 "loss": accum_loss,
                                 "config": cfg.__dict__,
                                 "model_config": cfg.__dict__,
@@ -658,9 +773,13 @@ class ArisTrainer:
             total_time = time.time() - t_start
             print("-" * 105)
             print(f"Clean Training Run Completed in {int(total_time // 60)}m {int(total_time % 60):02d}s!")
-            print(f"Final Checkpoint: {ckpt_path} ({ckpt_path.stat().st_size / (1024*1024):.2f} MB)")
+            final_path = ckpt_path if ckpt_path.exists() else (load_source if load_source is not None else ckpt_path)
+            if final_path.exists():
+                print(f"Final Checkpoint: {final_path} ({final_path.stat().st_size / (1024*1024):.2f} MB)")
+            else:
+                print(f"Final Checkpoint: (none written — start_step={start_step} >= total_steps={total_steps})")
             print("=" * 105)
-            return ckpt_path
+            return final_path
 
         finally:
             cls._set_windows_sleep_state(False)
@@ -670,18 +789,7 @@ class ArisTrainer:
         """Loads ArisLM and returns (model, cumulative_step)."""
         device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-        cfg_dict = checkpoint.get("model_config") or checkpoint.get("config", {})
-
-        config = ArisConfig(
-            vocab_size=cfg_dict["vocab_size"],
-            max_seq_len=cfg_dict["max_seq_len"],
-            embed_dim=cfg_dict["embed_dim"],
-            num_layers=cfg_dict["num_layers"],
-            num_query_heads=cfg_dict["num_query_heads"],
-            num_kv_heads=cfg_dict["num_kv_heads"],
-            ff_dim=cfg_dict.get("ff_dim"),
-            tie_word_embeddings=cfg_dict.get("tie_word_embeddings", True),
-        )
+        config = ArisConfig.from_checkpoint(checkpoint)
 
         actual_sd_elements = sum(v.numel() for v in checkpoint["model_state_dict"].values())
         expected_sd_elements = config.expected_state_dict_count()

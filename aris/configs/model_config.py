@@ -6,9 +6,10 @@ Purpose:
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, fields, is_dataclass, asdict
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Dict, Any, Mapping
 
 
 @dataclass
@@ -39,13 +40,39 @@ class ArisConfig:
     eos_token_id: int = 3
     
     def __post_init__(self):
-        assert self.embed_dim % self.num_query_heads == 0, "embed_dim must be divisible by num_query_heads"
-        assert self.num_query_heads % self.num_kv_heads == 0, "num_query_heads must be divisible by num_kv_heads"
-        
+        if self.vocab_size <= 0:
+            raise ValueError(f"vocab_size must be positive, got {self.vocab_size}")
+        if self.max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be positive, got {self.max_seq_len}")
+        if self.embed_dim <= 0:
+            raise ValueError(f"embed_dim must be positive, got {self.embed_dim}")
+        if self.num_layers <= 0:
+            raise ValueError(f"num_layers must be positive, got {self.num_layers}")
+        if self.num_query_heads <= 0 or self.num_kv_heads <= 0:
+            raise ValueError(
+                f"Head counts must be positive, got num_query_heads={self.num_query_heads}, num_kv_heads={self.num_kv_heads}"
+            )
+        if self.embed_dim % self.num_query_heads != 0:
+            raise ValueError("embed_dim must be divisible by num_query_heads")
+        if self.num_query_heads % self.num_kv_heads != 0:
+            raise ValueError("num_query_heads must be divisible by num_kv_heads")
+        if (self.embed_dim // self.num_query_heads) % 2 != 0:
+            raise ValueError(
+                f"head_dim ({self.embed_dim // self.num_query_heads}) must be even for RoPE"
+            )
+        if not math.isfinite(self.rope_theta) or self.rope_theta <= 0.0:
+            raise ValueError(f"rope_theta must be positive and finite, got {self.rope_theta}")
+        if not math.isfinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0:
+            raise ValueError(f"rms_norm_eps must be positive and finite, got {self.rms_norm_eps}")
+        if not math.isfinite(self.dropout) or not (0.0 <= self.dropout < 1.0):
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {self.dropout}")
+
         # SwiGLU standard dimension scaling: ~2/3 of 4x embed_dim rounded to multiple of 64
         if self.ff_dim is None:
             hidden = int(2 * (4 * self.embed_dim) / 3)
             self.ff_dim = ((hidden + 63) // 64) * 64
+        if self.ff_dim <= 0:
+            raise ValueError(f"ff_dim must be positive, got {self.ff_dim}")
 
     @classmethod
     def from_rung(cls, rung: str, vocab_size: Optional[int] = None, max_seq_len: Optional[int] = None) -> ArisConfig:
@@ -100,6 +127,55 @@ class ArisConfig:
             )
         else:
             raise ValueError(f"Unknown rung '{rung}'. Supported: 'small', 'medium' ('gen3'), 'pico'.")
+
+    @classmethod
+    def from_dict(cls, cfg_dict: Mapping[str, Any]) -> ArisConfig:
+        """
+        Rebuilds a config from a serialized dict, keeping EVERY known architecture field
+        (including rope_theta, rms_norm_eps, special token ids). Unknown keys are ignored so
+        older/newer checkpoints stay loadable. Rebuilding with only a hand-picked subset of
+        fields silently reverts e.g. gen3's rope_theta=25000 back to the 10000 default.
+        """
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in dict(cfg_dict).items() if k in known})
+
+    @staticmethod
+    def _coerce_cfg_dict(raw: Any) -> Dict[str, Any]:
+        if is_dataclass(raw) and not isinstance(raw, type):
+            return asdict(raw)
+        if isinstance(raw, Mapping):
+            return dict(raw)
+        raise TypeError(f"Unsupported checkpoint config object type: {type(raw).__name__}")
+
+    @classmethod
+    def checkpoint_config_dict(cls, checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
+        """
+        Returns the architecture dict stored in a checkpoint. Trainer checkpoints write both
+        'config' and 'model_config'; older merged checkpoints wrote only 'model_config'.
+        Raises KeyError if neither exists, or ValueError if both exist and disagree.
+        """
+        raw_cfg = checkpoint.get("config")
+        raw_mcfg = checkpoint.get("model_config")
+        if raw_cfg is None and raw_mcfg is None:
+            raise KeyError("Checkpoint has neither 'config' nor 'model_config'; cannot rebuild ArisConfig.")
+        if raw_cfg is not None and raw_mcfg is not None:
+            d1 = cls._coerce_cfg_dict(raw_cfg)
+            d2 = cls._coerce_cfg_dict(raw_mcfg)
+            known = {f.name for f in fields(cls)}
+            diffs = {
+                k: (d1.get(k), d2.get(k))
+                for k in (set(d1) | set(d2)) & known
+                if d1.get(k) != d2.get(k)
+            }
+            if diffs:
+                raise ValueError(f"Checkpoint 'config' and 'model_config' disagree on fields: {diffs}")
+            return d1
+        return cls._coerce_cfg_dict(raw_cfg if raw_cfg is not None else raw_mcfg)
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: Mapping[str, Any]) -> ArisConfig:
+        """Rebuilds the exact architecture config stored in a loaded checkpoint dict."""
+        return cls.from_dict(cls.checkpoint_config_dict(checkpoint))
 
     @property
     def head_dim(self) -> int:

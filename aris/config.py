@@ -46,11 +46,13 @@ TOKENIZER_PATH = _resolve_env_path("TOKENIZER_PATH", MODELS_DIR / "aris_bpe_toke
 LM_CHECKPOINT_PATH = _resolve_env_path("LM_CHECKPOINT_PATH", MODELS_DIR / "aris_lm_clean_small_15x.pt")
 
 # Database Configuration (MySQL Relational Memory)
+_mysql_port_raw = (os.getenv("MYSQL_PORT") or "").strip()
+_mysql_port = int(_mysql_port_raw) if (_mysql_port_raw.isascii() and _mysql_port_raw.isdigit() and 1 <= int(_mysql_port_raw) <= 65535) else 3306
 DB_CONFIG = {
     "host": os.getenv("MYSQL_HOST", "127.0.0.1"),
-    "port": int(os.getenv("MYSQL_PORT", 3306)),
+    "port": _mysql_port,
     "user": os.getenv("MYSQL_USER", "root"),
-    "password": os.getenv("MYSQL_PASSWORD", "root@123"),
+    "password": os.getenv("MYSQL_PASSWORD", ""),
     "database": os.getenv("MYSQL_DATABASE", "aris_db"),
     "charset": "utf8mb4",
 }

@@ -9,12 +9,12 @@ Fixes Applied from Senior Audit:
 
 from __future__ import annotations
 from pathlib import Path
-from typing import List, Optional, Union, Iterator, Dict, Any
+from typing import List, Optional, Union, Iterator, Dict, Any, Tuple
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
 from tokenizers.trainers import BpeTrainer
-from tokenizers.pre_tokenizers import ByteLevel
+from tokenizers.pre_tokenizers import ByteLevel, Digits, Sequence as PreTokenizerSequence
 from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 
 
@@ -23,7 +23,7 @@ class ArisTokenizer:
     Byte-Level BPE Tokenizer for AR.I.S with ChatML format and exact whitespace fidelity.
     """
 
-    # AR.I.S Native Chat & Tool Tokens
+    # AR.I.S Native Chat, Reasoning & Tool Tokens (synced with Tokenizer V3 IDs 0..16)
     SPECIAL_TOKENS = [
         "<|pad|>",
         "<|unk|>",
@@ -31,9 +31,17 @@ class ArisTokenizer:
         "<|eos|>",
         "<|im_start|>",
         "<|im_end|>",
-        "<|tool_call|>",
-        "<|tool_result|>",
         "<|thought|>",
+        "<|thought_end|>",
+        "<|tool_call|>",
+        "<|tool_response|>",
+        "<|tool_result|>",
+        "<|tool_def|>",
+        "<|plan|>",
+        "<|endoftext|>",
+        "<|fim_prefix|>",
+        "<|fim_middle|>",
+        "<|fim_suffix|>",
     ]
 
     def __init__(self, tokenizer: Optional[Tokenizer] = None):
@@ -41,7 +49,16 @@ class ArisTokenizer:
             self._tokenizer = tokenizer
         else:
             self._tokenizer = Tokenizer(BPE(unk_token="<|unk|>"))
-            self._tokenizer.pre_tokenizer = ByteLevel()
+            # Pre-tokenization contract (matches Tokenizer V3 and BACKLOG item 2):
+            #  1. Digits(individual_digits=True): every digit becomes its own pre-token, so BPE
+            #     can never merge multi-digit numbers into opaque chunks (keeps place-value
+            #     arithmetic learnable for GSM8K / synthetic math).
+            #  2. ByteLevel(add_prefix_space=False): byte-level coverage without injecting an
+            #     artificial leading space before the first word of every text.
+            self._tokenizer.pre_tokenizer = PreTokenizerSequence([
+                Digits(individual_digits=True),
+                ByteLevel(add_prefix_space=False),
+            ])
             self._tokenizer.decoder = ByteLevelDecoder()
 
     def get_token_id(self, token: str) -> int:
@@ -78,6 +95,45 @@ class ArisTokenizer:
     def im_end_id(self) -> int:
         return self.get_token_id("<|im_end|>")
 
+    def get_optional_token_id(self, token: str) -> Optional[int]:
+        """Returns token ID if registered in the loaded tokenizer vocabulary, else None."""
+        tid = self._tokenizer.token_to_id(token)
+        return tid if tid is not None else None
+
+    @property
+    def thought_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|thought|>")
+
+    @property
+    def thought_end_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|thought_end|>")
+
+    @property
+    def tool_call_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|tool_call|>")
+
+    @property
+    def tool_response_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|tool_response|>")
+
+    @property
+    def tool_result_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|tool_result|>")
+
+    @property
+    def tool_def_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|tool_def|>")
+
+    @property
+    def plan_id(self) -> Optional[int]:
+        return self.get_optional_token_id("<|plan|>")
+
+    @property
+    def registered_special_tokens(self) -> List[str]:
+        """Returns all special token strings actually registered inside the loaded tokenizer."""
+        decoder = self._tokenizer.get_added_tokens_decoder()
+        return [tok.content for tok in decoder.values() if getattr(tok, "special", False)]
+
     @property
     def vocab_size(self) -> int:
         return self._tokenizer.get_vocab_size()
@@ -92,13 +148,57 @@ class ArisTokenizer:
             ids = [self.bos_id] + ids + [self.eos_id]
         return ids
 
-    def format_chat_message(self, role: str, content: str) -> str:
+    def encode_with_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+        """
+        Encodes text and returns (token_ids, character_offsets), where each offset is the
+        (start, end) character span in `text` covered by that token. Used to align
+        model-derived per-token signals (e.g. surprisal) back onto words.
+        """
+        if not text:
+            return [], []
+        encoding = self._tokenizer.encode(text)
+        return list(encoding.ids), [tuple(o) for o in encoding.offsets]
+
+    def _neutralize_special_tokens(self, text: str) -> str:
+        """
+        Prevents untrusted message content from injecting literal ChatML or tool control tokens
+        (e.g. `<|im_end|>`, `<|im_start|>assistant`, `<|tool_call|>`) by breaking the `<|` delimiter
+        with a zero-width separator so it stays human-readable but cannot encode to a control ID.
+        """
+        if not text or "<|" not in text:
+            return text
+        out = text
+        for st in self.registered_special_tokens:
+            if st in out:
+                out = out.replace(st, st.replace("<|", "<\u200b|", 1))
+        return out
+
+    def format_chat_message(self, role: str, content: str, allow_special_in_content: bool = False) -> str:
         """
         Formats a single message according to the AR.I.S ChatML protocol:
         <|im_start|>role
         content<|im_end|>
+        By default, literal special tokens inside `content` are neutralized to stop prompt/turn forgery.
         """
-        return f"<|im_start|>{role}\n{content}<|im_end|>\n"
+        safe_role = role.strip() if isinstance(role, str) else ""
+        if not safe_role:
+            raise ValueError("Chat message role must be a non-empty string")
+        if (
+            any(ch in safe_role for ch in ("\n", "\r", "\x00"))
+            or self._neutralize_special_tokens(safe_role) != safe_role
+        ):
+            raise ValueError(f"Invalid chat role containing control characters or special tokens: {role!r}")
+        body = content if allow_special_in_content else self._neutralize_special_tokens(content)
+        return f"<|im_start|>{safe_role}\n{body}<|im_end|>\n"
+
+    @staticmethod
+    def generation_prefix(role: str = "assistant") -> str:
+        """
+        The ChatML header that opens a turn ('<|im_start|>assistant\n'). At inference time
+        this header is always supplied as part of the PROMPT, so during SFT it must be
+        masked from the loss (the model should learn the reply, not the header).
+        """
+        return f"<|im_start|>{role}\n"
 
     def encode_chat(self, messages: List[Dict[str, str]], add_generation_prompt: bool = True) -> List[int]:
         """
@@ -112,22 +212,30 @@ class ArisTokenizer:
             formatted_text += self.format_chat_message(msg["role"], msg["content"])
 
         if add_generation_prompt:
-            formatted_text += "<|im_start|>assistant\n"
+            formatted_text += self.generation_prefix("assistant")
 
         return self.encode(formatted_text, add_special_tokens=False)
 
-    def decode(self, ids: Union[int, List[int], torch.Tensor], skip_special_tokens: bool = True) -> str:
+    def decode(
+        self,
+        ids: Union[int, List[int], List[List[int]], torch.Tensor],
+        skip_special_tokens: bool = True,
+    ) -> Union[str, List[str]]:
         """
-        Decodes token IDs back to string.
-        Fixes Critical Bug 2: Does NOT call .strip() — preserves exact whitespace and indentation.
+        Decodes token IDs back to string(s) without stripping whitespace/indentation.
+        Handles int, 0-D/1-D/2-D+ torch.Tensor, 1-D List[int], and 2-D List[List[int]].
         """
         if isinstance(ids, torch.Tensor):
-            if ids.dim() > 1:
-                # If 2D batch tensor, decode each item
-                return [self.decode(row.tolist(), skip_special_tokens=skip_special_tokens) for row in ids]
-            ids = ids.tolist()
+            if ids.dim() == 0:
+                ids = [int(ids.item())]
+            elif ids.dim() > 1:
+                return [self.decode(row, skip_special_tokens=skip_special_tokens) for row in ids]
+            else:
+                ids = ids.tolist()
         elif isinstance(ids, int):
             ids = [ids]
+        elif isinstance(ids, list) and ids and isinstance(ids[0], list):
+            return [self.decode(row, skip_special_tokens=skip_special_tokens) for row in ids]
 
         return self._tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
 

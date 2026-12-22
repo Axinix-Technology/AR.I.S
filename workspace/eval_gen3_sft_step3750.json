@@ -1,0 +1,52 @@
+[
+  {
+    "checkpoint": "Target Checkpoint",
+    "pretrain_mode": false,
+    "device": "cpu",
+    "held_out_nll": 3.245869061267471,
+    "bpb": 1.1121302368356634,
+    "per_corpus_nll": {
+      "gsm8k_test": {
+        "nll": 2.5796276575752666,
+        "bpb": 1.6674692553195871
+      },
+      "squad_val": {
+        "nll": 0.7330915391826021,
+        "bpb": 1.061017359917219
+      },
+      "ultrachat_test_gen": {
+        "nll": 3.290520842952474,
+        "bpb": 1.0298154543218563
+      },
+      "ultrachat_test_sft": {
+        "nll": 3.51597918017421,
+        "bpb": 1.081273308727163
+      }
+    },
+    "induction_acc": 10.0,
+    "distractor_confusion_rate": 16.666666666666664,
+    "gsm8k_acc": 0.0,
+    "gsm8k_ci": [
+      0.0,
+      0.0
+    ],
+    "mbpp_pass1": 0.0,
+    "mbpp_ci": [
+      0.0,
+      0.0
+    ],
+    "squad_f1": 10.555555555555557,
+    "squad_em": 6.666666666666667,
+    "stop_compliance": 31.666666666666664,
+    "stop_by_task": {
+      "gsm8k": 3.3333333333333335,
+      "mbpp": 0.0,
+      "squad": 100.0,
+      "induction": 23.333333333333332
+    },
+    "rep_rate": 96.66666666666667,
+    "copy_probe": 0.0,
+    "copy_lead": 0.0,
+    "add_probe": 3.0
+  }
+]

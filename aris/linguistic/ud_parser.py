@@ -30,7 +30,8 @@ class UDToken:
 
     @classmethod
     def from_conllu_line(cls, line: str) -> Optional[UDToken]:
-        parts = line.strip().split("\t")
+        # Strip line endings only — never `.strip()` trailing tabs, which represent an empty 10th (MISC) column.
+        parts = line.rstrip("\r\n").split("\t")
         if len(parts) < 10:
             return None
 
@@ -107,8 +108,8 @@ class ArisUDParser:
         sent_text = ""
 
         for line in text_lines:
-            line = line.strip()
-            if not line:
+            line = line.rstrip("\r\n")
+            if not line.strip():
                 if current_tokens:
                     yield UDSentence(
                         sent_id=sent_id or f"sent_{len(current_tokens)}",

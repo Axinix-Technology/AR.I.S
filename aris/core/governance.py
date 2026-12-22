@@ -11,7 +11,6 @@ from __future__ import annotations
 from typing import Dict, Any, List, Optional
 import math
 
-from ..memory.schema import EntityNode, RelationEdge
 from ..memory.graph_store import ArisGraphStore
 
 
@@ -26,9 +25,13 @@ class EpistemicGovernor:
         self,
         graph_store: Optional[ArisGraphStore] = None,
         verification_threshold: float = 0.7,
+        hypothesis_threshold: float = 0.35,
+        salience_threshold: float = 0.74,
     ):
         self.graph_store = graph_store
         self.verification_threshold = verification_threshold
+        self.hypothesis_threshold = hypothesis_threshold
+        self.salience_threshold = salience_threshold
 
     def evaluate_candidate_memory(
         self,
@@ -36,32 +39,70 @@ class EpistemicGovernor:
         description: str,
         source: str = "dialogue",
         user_confirmed: bool = False,
+        salience: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Tier 1: Evaluates candidate entity/fact before admission to permanent memory.
-        Calculates epistemic confidence based on authority origin and corroboration.
+        Calculates epistemic confidence based on authority origin, neural/subword information
+        salience, and corroboration. Low-information function tokens (salience < salience_threshold)
+        receive sub-threshold confidence and are rejected before graph insertion.
         """
-        # Tier 0 Override: Direct user confirmation has maximum authority
-        if user_confirmed or source in ("user_direct", "constitutional_root"):
+        if not isinstance(name, str) or not name.strip():
+            return {
+                "permitted": False,
+                "status": "rejected",
+                "confidence": 0.0,
+                "reason": "Empty or non-string candidate name",
+            }
+
+        name_clean = name.strip()
+        source_norm = source.strip().lower() if isinstance(source, str) else ""
+
+        # Tier 0 / Verified Tool Override: ONLY strict boolean True or grounded provenance can verify
+        if user_confirmed is True or source_norm in ("user_direct", "constitutional_root", "tool_verified"):
             return {
                 "permitted": True,
                 "status": "verified",
                 "confidence": 1.0,
-                "reason": "Direct Tier 0 Sovereign User / Root origin",
+                "reason": "Direct Tier 0 Sovereign User / tool-verified provenance",
             }
 
-        # For dialogue extractions without explicit confirmation:
-        # Check if already present in graph store
-        existing = self.graph_store.find_entity_by_name(name) if self.graph_store else None
+        # Continuous neural/information salience gate (rejects low-information closed-class tokens)
+        if salience is not None:
+            if isinstance(salience, bool) or not isinstance(salience, (int, float)):
+                return {
+                    "permitted": False,
+                    "status": "rejected",
+                    "confidence": 0.0,
+                    "reason": f"Invalid salience value type: {salience!r}",
+                }
+            if not math.isfinite(salience) or salience < self.salience_threshold:
+                scaled_conf = max(0.0, min(self.hypothesis_threshold * 0.5, float(salience) * 0.25 if math.isfinite(salience) else 0.0))
+                return {
+                    "permitted": False,
+                    "status": "rejected",
+                    "confidence": scaled_conf,
+                    "reason": (
+                        f"Insufficient information salience ({salience:.3f} < {self.salience_threshold:.3f}); "
+                        "low-information closed-class token blocked from knowledge graph"
+                    ),
+                }
+
+        # For unconfirmed dialogue mentions: repetition alone MUST NEVER upgrade a claim to verified.
+        existing = self.graph_store.find_entity_by_name(name_clean) if self.graph_store else None
 
         if existing:
-            # Corroboration increases confidence with access count
-            corroboration_score = min(0.9, 0.4 + (existing.access_count * 0.1))
+            # Cap unverified dialogue confidence strictly below verification_threshold
+            max_unverified = max(0.45, self.verification_threshold - 0.05)
+            corroboration_score = min(max_unverified, 0.45 + (existing.access_count * 0.05))
             return {
                 "permitted": True,
-                "status": "verified" if corroboration_score >= self.verification_threshold else "hypothesis",
+                "status": "hypothesis",
                 "confidence": corroboration_score,
-                "reason": f"Corroborated across {existing.access_count + 1} observations",
+                "reason": (
+                    f"Repeated unverified dialogue mention ({existing.access_count + 1} observations); "
+                    "remains hypothesis until grounded by Tier 0 confirmation or tool verification"
+                ),
             }
 
         # Single uncorroborated mention starts as a hypothesis
@@ -77,18 +118,18 @@ class EpistemicGovernor:
         Tier 2: Intrinsic Teleological Authority (Auto-Discovery).
         Identifies structural knowledge gaps in the graph to direct autonomous learning.
         """
-        if not self.graph_store:
+        if not self.graph_store or max_gaps <= 0:
             return []
 
-        all_entities = self.graph_store.get_all_entities()
-        if not all_entities:
-            return []
+        with self.graph_store.session():
+            all_entities = self.graph_store.get_all_entities()
+            if not all_entities:
+                return []
+            out_deg_map, in_deg_map = self.graph_store.get_degree_maps()
 
         gaps = []
         for ent in all_entities:
-            out_edges = self.graph_store.get_out_edges(ent.id)
-            in_edges = self.graph_store.get_in_edges(ent.id)
-            total_edges = len(out_edges) + len(in_edges)
+            total_edges = out_deg_map.get(ent.id, 0) + in_deg_map.get(ent.id, 0)
 
             # Isolated or poorly-connected nodes represent knowledge gaps
             if total_edges <= 1:
@@ -109,7 +150,22 @@ class EpistemicGovernor:
         Tier 3: Deontic Action Authority.
         Gates actions based on reversibility, risk, and authorization tiers.
         """
-        action_type = action_type.lower()
+        if not isinstance(action_type, str) or not action_type.strip():
+            return {
+                "allowed": False,
+                "tier": "Tier 3 Invalid Action",
+                "reason": "Action type must be a non-empty string",
+            }
+
+        if context is not None and not isinstance(context, dict):
+            return {
+                "allowed": False,
+                "tier": "Tier 3 Invalid Context",
+                "reason": "Permission context must be a dictionary or None",
+            }
+
+        action_type = action_type.strip().lower()
+        ctx = context or {}
 
         # Class 1: Reflective / Passive actions are always permitted
         if action_type in ("memory_read", "embedding_compute", "inference", "benchmark_eval"):
@@ -119,9 +175,41 @@ class EpistemicGovernor:
                 "reason": "Passive, non-mutating cognitive operation",
             }
 
-        # Class 2: Memory mutations require confidence verification
+        # Class 2: Memory mutations require valid positive finite numeric confidence (never bool)
         if action_type in ("memory_write", "relation_create"):
-            confidence = (context or {}).get("confidence", 0.0)
+            raw_conf = ctx.get("confidence", 0.0)
+            if isinstance(raw_conf, bool):
+                return {
+                    "allowed": False,
+                    "tier": "Tier 1 Epistemic Rejection",
+                    "reason": f"Boolean confidence value rejected: {raw_conf!r}",
+                }
+            try:
+                confidence = float(raw_conf)
+            except (TypeError, ValueError):
+                return {
+                    "allowed": False,
+                    "tier": "Tier 1 Epistemic Rejection",
+                    "reason": f"Invalid confidence value: {raw_conf!r}",
+                }
+
+            if not math.isfinite(confidence) or confidence <= 0.0:
+                return {
+                    "allowed": False,
+                    "tier": "Tier 1 Epistemic Rejection",
+                    "reason": f"Non-positive or non-finite confidence ({confidence})",
+                }
+
+            if confidence < self.hypothesis_threshold:
+                return {
+                    "allowed": False,
+                    "tier": "Tier 1 Epistemic Noise Rejection",
+                    "reason": (
+                        f"Confidence below minimum hypothesis admission floor "
+                        f"({confidence:.2f} < {self.hypothesis_threshold:.2f})"
+                    ),
+                }
+
             if confidence >= self.verification_threshold:
                 return {
                     "allowed": True,
@@ -136,6 +224,13 @@ class EpistemicGovernor:
             }
 
         # Class 3: External real-world actions require Tier 0 confirmation
+        if ctx.get("user_confirmed") is True:
+            return {
+                "allowed": True,
+                "tier": "Tier 0 Sovereign Confirmed",
+                "reason": f"External action '{action_type}' confirmed by Tier 0 user",
+            }
+
         return {
             "allowed": False,
             "tier": "Tier 0 Sovereign Override Required",
