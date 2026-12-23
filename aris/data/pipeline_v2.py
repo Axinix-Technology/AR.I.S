@@ -614,9 +614,6 @@ class ArisDataPipelineV2(IterableDataset):
             supp = r.get("supporting_facts", {})
             if not q or not ans:
                 continue
-            if self.check_13gram_contamination(q, ctx_str, ans):
-                self.total_decontaminated_sequences += 1
-                continue
 
             title_map: Dict[str, List[str]] = {}
             if isinstance(ctx, dict):
@@ -657,6 +654,9 @@ class ArisDataPipelineV2(IterableDataset):
                 ctx_parts.append(f"[{t}] {text_block}".strip())
 
             ctx_str = "\n".join(ctx_parts)
+            if self.check_13gram_contamination(q, ctx_str, ans):
+                self.total_decontaminated_sequences += 1
+                continue
             p = f"Background Information:\n{ctx_str}\nQuestion: {q}"
             sample = self._shrink_context_and_tokenize(p, ans, "hotpotqa")
             if sample:

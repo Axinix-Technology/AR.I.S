@@ -117,6 +117,8 @@ def handle_train_lm(args):
         decontaminate_13gram=getattr(args, "decontaminate", True),
         allow_batch_change=getattr(args, "allow_batch_change", False),
         pretrain=getattr(args, "pretrain", False),
+        web_tokens=getattr(args, "web_tokens", False),
+        web_dir=Path(args.web_dir) if getattr(args, "web_dir", None) else None,
     )
 
 
@@ -303,6 +305,8 @@ def main():
     p_lm.add_argument("--no-decontaminate", dest="decontaminate", action="store_false", help="Disable 13-gram held-out decontamination (enabled by default)")
     p_lm.add_argument("--allow-batch-change", action="store_true", help="Allow resuming with a different batch_size*accum_steps and rescale remaining steps")
     p_lm.add_argument("--pretrain", action="store_true", help="Phase 1 unmasked causal pretraining across all tokens before SFT")
+    p_lm.add_argument("--web-tokens", action="store_true", help="Direct raw web token causal pretraining (e.g. FineWeb-Edu Parquet shards, zero ChatML wrapper)")
+    p_lm.add_argument("--web-dir", type=str, default=None, help="Optional directory containing raw web Parquet shards with a 'text' column")
 
     # Chat
     p_chat = subparsers.add_parser("chat", help="Start interactive dialogue session with ArisLM")

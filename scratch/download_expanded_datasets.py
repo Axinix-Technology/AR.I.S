@@ -306,7 +306,28 @@ def download_ud(download_archive: bool = True):
         print(f"[Bonus] UD Archive already present: {ud_dest.name}")
 
 
-def download_all(with_ud: bool = True):
+def download_web_shards(num_shards: int = 1):
+    """
+    Downloads raw educational web text Parquet shards from HuggingFaceFW/fineweb-edu
+    (`sample/10BT/000_00000.parquet`, `001_00000.parquet`, ...) into `<DATA_DIR>/web/`
+    for standard LLM direct web token causal pretraining.
+    """
+    if num_shards <= 0:
+        return
+    web_dir = DATA_DIR / "web"
+    web_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(num_shards):
+        fname = f"{idx:03d}_00000.parquet"
+        dest = web_dir / f"fineweb_edu_10bt_{fname}"
+        if not dest.exists():
+            print(f"[Web] Downloading FineWeb-Edu 10BT shard {idx + 1}/{num_shards} ({fname})...")
+            _hf_download_with_retry("HuggingFaceFW/fineweb-edu", f"sample/10BT/{fname}", dest)
+            print(f"      FineWeb-Edu saved: {dest} ({dest.stat().st_size / (1024*1024):.2f} MB)")
+        else:
+            print(f"[Web] FineWeb-Edu shard already present: {dest.name} ({dest.stat().st_size / (1024*1024):.2f} MB)")
+
+
+def download_all(with_ud: bool = True, web_shards: int = 0):
     print("=======================================================")
     print("  AR.I.S Unified Master Dataset Downloader")
     print("  Hugging Face Authentication:", "Active (Higher Rate Limits)" if HF_TOKEN else "Unauthenticated")
@@ -324,6 +345,8 @@ def download_all(with_ud: bool = True):
         download_ud(download_archive=True)
     else:
         download_ud(download_archive=False)
+    if web_shards > 0:
+        download_web_shards(num_shards=web_shards)
     print("\n[Complete] All foundational & QA datasets are synchronized and ready for training!")
 
 
@@ -334,9 +357,10 @@ if __name__ == "__main__":
     parser.add_argument("--no-ud", action="store_true", help="Skip downloading the 550MB Universal Dependencies archive")
     parser.add_argument("--with-ud", action="store_true", help="Include Universal Dependencies archive (default)")
     parser.add_argument("--with", dest="with_feature", type=str, default=None, help="Include optional datasets like 'ud'")
+    parser.add_argument("--web-shards", type=int, default=0, help="Number of FineWeb-Edu 10BT raw web Parquet shards to download into <data-dir>/web/ (default: 0)")
     args = parser.parse_args()
     if args.data_dir:
         DATA_DIR = Path(args.data_dir)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
     with_ud = not args.no_ud
-    download_all(with_ud=with_ud)
+    download_all(with_ud=with_ud, web_shards=args.web_shards)

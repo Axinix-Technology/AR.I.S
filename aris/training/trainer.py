@@ -31,6 +31,7 @@ from ..configs.model_config import ArisConfig
 from ..models.aris_lm import ArisLM
 from ..tokenizer.bpe_tokenizer import ArisTokenizer
 from ..data.pipeline_v2 import ArisDataPipelineV2, build_or_load_13gram_hashes
+from ..data.web_stream import WebTokenPipeline
 
 
 def _make_grad_scaler(enabled: bool):
@@ -337,6 +338,8 @@ class ArisTrainer:
         epoch_caps: Optional[Dict[str, int]] = None,
         allow_batch_change: bool = False,
         pretrain: bool = False,
+        web_tokens: bool = False,
+        web_dir: Optional[Path] = None,
         max_consecutive_nonfinite_steps: int = 50,
     ) -> Path:
         """
@@ -411,7 +414,9 @@ class ArisTrainer:
             param_groups = _build_optimizer_param_groups(model, weight_decay=0.1)
             optimizer = AdamW(param_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
 
-            # 6. Initialize Data Pipeline V2 (paced epoch caps + 13-gram decontamination)
+            # 6. Initialize Data Pipeline (Direct Web Token Pretraining OR Manifest-Driven V2)
+            if web_tokens:
+                pretrain = True
             resolved_data_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("ARIS_DATA_DIR", BASE_DIR))
             effective_epoch_caps = epoch_caps if epoch_caps is not None else {"mbpp": 3, "gsm8k": 3, "dolly": 3}
             held_out_13grams = (
@@ -419,28 +424,45 @@ class ArisTrainer:
                 if decontaminate_13gram
                 else set()
             )
-            print(
-                f"Initializing Data Pipeline V2 (mode={'PRETRAIN' if pretrain else 'SFT'}, "
-                f"data_dir={resolved_data_dir}, "
-                f"decontam_13gram={decontaminate_13gram} [{len(held_out_13grams):,} hashes], "
-                f"epoch_caps={effective_epoch_caps})..."
-            )
-            pipeline = ArisDataPipelineV2(
-                tokenizer=tokenizer,
-                max_seq_len=cfg.max_seq_len,
-                decontaminate_13gram=decontaminate_13gram,
-                held_out_13grams=held_out_13grams,
-                epoch_caps=effective_epoch_caps,
-                seed=42,
-                data_dir=resolved_data_dir,
-                strict_manifest=strict_manifest,
-                total_target_sequences=total_steps * batch_size * accum_steps,
-                pretrain_mode=pretrain,
-            )
+            if web_tokens:
+                pipeline = WebTokenPipeline(
+                    tokenizer=tokenizer,
+                    max_seq_len=cfg.max_seq_len,
+                    data_dir=resolved_data_dir,
+                    web_dir=Path(web_dir) if web_dir is not None else None,
+                    decontaminate_13gram=decontaminate_13gram,
+                    held_out_13grams=held_out_13grams,
+                    seed=42,
+                )
+                print(
+                    f"Initializing Direct Web Token Pipeline (mode=WEB_PRETRAIN, "
+                    f"shards={len(pipeline.shard_paths)}, "
+                    f"eos_id={pipeline.eos_id}, "
+                    f"decontam_13gram={decontaminate_13gram} [{len(held_out_13grams):,} hashes])..."
+                )
+            else:
+                print(
+                    f"Initializing Data Pipeline V2 (mode={'PRETRAIN' if pretrain else 'SFT'}, "
+                    f"data_dir={resolved_data_dir}, "
+                    f"decontam_13gram={decontaminate_13gram} [{len(held_out_13grams):,} hashes], "
+                    f"epoch_caps={effective_epoch_caps})..."
+                )
+                pipeline = ArisDataPipelineV2(
+                    tokenizer=tokenizer,
+                    max_seq_len=cfg.max_seq_len,
+                    decontaminate_13gram=decontaminate_13gram,
+                    held_out_13grams=held_out_13grams,
+                    epoch_caps=effective_epoch_caps,
+                    seed=42,
+                    data_dir=resolved_data_dir,
+                    strict_manifest=strict_manifest,
+                    total_target_sequences=total_steps * batch_size * accum_steps,
+                    pretrain_mode=pretrain,
+                )
 
             # 7. Checkpoint Resolution
             if checkpoint_name is None:
-                mode_tag = "_pretrain" if pretrain else ""
+                mode_tag = "_web_pretrain" if web_tokens else ("_pretrain" if pretrain else "")
                 if pilot:
                     ckpt_name = f"aris_lm_clean_{rung}{mode_tag}_pilot.pt"
                 else:
@@ -607,6 +629,7 @@ class ArisTrainer:
                                 "tokens_per_step": tokens_per_step,
                                 "budget_mult": b_mult,
                                 "pretrain_mode": pretrain,
+                                "web_tokens": web_tokens,
                                 "loss": 0.0,
                                 "config": cfg.__dict__,
                                 "model_config": cfg.__dict__,
@@ -729,6 +752,7 @@ class ArisTrainer:
                             "tokens_per_step": tokens_per_step,
                             "budget_mult": b_mult,
                             "pretrain_mode": pretrain,
+                            "web_tokens": web_tokens,
                             "loss": accum_loss,
                             "config": cfg.__dict__,
                             "model_config": cfg.__dict__,
@@ -752,6 +776,7 @@ class ArisTrainer:
                                 "tokens_per_step": tokens_per_step,
                                 "budget_mult": b_mult,
                                 "pretrain_mode": pretrain,
+                                "web_tokens": web_tokens,
                                 "loss": accum_loss,
                                 "config": cfg.__dict__,
                                 "model_config": cfg.__dict__,

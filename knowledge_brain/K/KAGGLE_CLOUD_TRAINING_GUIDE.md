@@ -18,12 +18,13 @@ Kaggle provides **30 hours per week of free Dual Nvidia T4 or P100 GPUs**, 30 GB
 
 ### Cell 1: Clone Repository & Install Dependencies
 ```bash
-!git clone https://github.com/<your-username>/AR.I.S.git
+!git clone https://github.com/Axinix-Technology/AR.I.S.git
 %cd AR.I.S
 !pip install -r requirements.txt
+!mkdir -p /kaggle/temp/aris_data /kaggle/working/aris_backups models workspace
 ```
 
-### Cell 2: (Optional) Set `HF_TOKEN` & Download Founmmidation Datasets
+### Cell 2: (Optional) Set `HF_TOKEN` & Download Foundation + Raw Web Datasets
 > [!WARNING]
 > **Do NOT** upload your local `.env` file (`SECRET_KEY`, `MYSQL_PASSWORD`, etc.) to Kaggle or commit it to Git. On Kaggle, only `HF_TOKEN` is useful (for higher Hugging Face download rate limits), and it should be stored in **Add-ons → Secrets** as `HF_TOKEN`.
 
@@ -38,9 +39,9 @@ except Exception:
 ```
 
 ```bash
-# Sourced from Hugging Face directly onto Kaggle's high-speed cloud connection
+# Downloads held-out/foundation corpora + 1 FineWeb-Edu 10BT raw web Parquet shard directly into /kaggle/temp/aris_data
 # (Includes automatic fallback to the HF Dataset Server Parquet API if any resolve/main shard returns 404)
-!python scratch/download_expanded_datasets.py
+!python scratch/download_expanded_datasets.py --data-dir /kaggle/temp/aris_data --no-ud --web-shards 1
 ```
 
 ### Cell 3: (Optional) Bring Your Checkpoint or Custom Chat
@@ -54,8 +55,8 @@ If you want to continue from your laptop's current checkpoint:
 ### Cell 4: Launch Blazing-Fast GPU Training
 On a T4 GPU, batch sizes can be increased to 16 with zero accumulation delay:
 ```bash
-# Balanced training across all pillars (datasets in /kaggle/temp/aris_data, backups in /kaggle/working/aris_backups):
-!python run.py train-lm --rung small --steps 5000 --batch-size 16 --accum-steps 2 --log-every 50 --save-every 500 --data-dir /kaggle/temp/aris_data --backup-dir /kaggle/working/aris_backups
+# Direct raw web token causal pretraining (3,400 steps, datasets in /kaggle/temp/aris_data, backups in /kaggle/working/aris_backups):
+!python run.py train-lm --rung gen3 --web-tokens --steps 3400 --batch-size 8 --accum-steps 4 --log-every 50 --save-every 500 --data-dir /kaggle/temp/aris_data --backup-dir /kaggle/working/aris_backups
 ```
 
 ### Cell 5: Evaluate the Milestone Scorecard

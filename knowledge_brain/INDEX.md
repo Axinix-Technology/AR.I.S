@@ -70,3 +70,6 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 
 ### [V]
 - [Vision-Language & Multimodal Architecture](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/V/VISION_MULTIMODAL_ARCHITECTURE.md) — Scene understanding, spatial relationships, object attribute reasoning, and multimodal image descriptions via LLaVA-Instruct.
+
+### [W]
+- [Direct Web Token Pretraining (`WebTokenPipeline`)](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/W/WEB_TOKEN_PRETRAINING.md) — Standard LLM raw web token causal pretraining on FineWeb-Edu Parquet shards with zero-padding packing, block-diagonal document isolation, 13-gram decontamination, and O(1) cursor resumption.
