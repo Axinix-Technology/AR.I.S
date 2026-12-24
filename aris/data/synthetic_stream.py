@@ -414,7 +414,7 @@ class SyntheticStreamGenerator:
             if hasattr(tokenizer, "generation_prefix")
             else "<|im_start|>assistant\n"
         )
-        asst_header_toks = tokenizer.encode(asst_header_text, add_special_tokens=False)
+        asst_header_toks = tokenizer.encode(asst_header_text, add_special_tokens=False, allow_special=True)
 
         attempts = 0
         max_attempts = max(32, max_seq_len)
@@ -426,8 +426,8 @@ class SyntheticStreamGenerator:
                 if hasattr(tokenizer, "format_chat_message")
                 else f"<|im_start|>user\n{prompt}<|im_end|>\n"
             )
-            asst_body_toks = tokenizer.encode(f"{answer}<|im_end|>\n", add_special_tokens=False)
-            user_toks = tokenizer.encode(user_text, add_special_tokens=False)
+            asst_body_toks = tokenizer.encode(f"{answer}<|im_end|>\n", add_special_tokens=False, allow_special=True)
+            user_toks = tokenizer.encode(user_text, add_special_tokens=False, allow_special=True)
             asst_toks = asst_header_toks + asst_body_toks
 
             pair_len = len(user_toks) + len(asst_toks)

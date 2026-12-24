@@ -428,13 +428,14 @@ class ArisDataPipelineV2(IterableDataset):
         4. In SFT mode, prompt tokens and external tool-result payloads are masked with -100.
         """
         asst_prefix_text = self.tokenizer.generation_prefix("assistant")
-        asst_header_toks = self.tokenizer.encode(asst_prefix_text, add_special_tokens=False)
-        asst_body_toks = self.tokenizer.encode(f"{raw_response}<|im_end|>\n", add_special_tokens=False)
+        asst_header_toks = self.tokenizer.encode(asst_prefix_text, add_special_tokens=False, allow_special=True)
+        asst_body_toks = self.tokenizer.encode(f"{raw_response}<|im_end|>\n", add_special_tokens=False, allow_special=True)
         asst_toks = asst_header_toks + asst_body_toks
 
         empty_user_toks = self.tokenizer.encode(
             self.tokenizer.format_chat_message("user", ""),
             add_special_tokens=False,
+            allow_special=True,
         )
         min_overhead = len(empty_user_toks) + 4
 
@@ -444,7 +445,7 @@ class ArisDataPipelineV2(IterableDataset):
 
         max_prompt_tok_budget = self.max_seq_len - len(asst_toks)
         user_text = self.tokenizer.format_chat_message("user", raw_prompt)
-        user_toks = self.tokenizer.encode(user_text, add_special_tokens=False)
+        user_toks = self.tokenizer.encode(user_text, add_special_tokens=False, allow_special=True)
 
         # Never blind left-truncate premises: drop overlong samples cleanly to prevent hallucination gradients.
         if len(user_toks) > max_prompt_tok_budget:

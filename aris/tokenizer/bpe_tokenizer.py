@@ -8,8 +8,9 @@ Fixes Applied from Senior Audit:
 """
 
 from __future__ import annotations
+import re
 from pathlib import Path
-from typing import List, Optional, Union, Iterator, Dict, Any, Tuple
+from typing import List, Optional, Union, Iterator, Dict, Any, Tuple, Set
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
@@ -60,6 +61,10 @@ class ArisTokenizer:
                 ByteLevel(add_prefix_space=False),
             ])
             self._tokenizer.decoder = ByteLevelDecoder()
+        self._special_cache_key: Optional[Tuple[Tuple[int, str], ...]] = None
+        self._special_tokens_list: List[str] = []
+        self._special_tokens_set: Set[str] = set()
+        self._special_pattern: Optional[re.Pattern[str]] = None
 
     def get_token_id(self, token: str) -> int:
         """
@@ -128,27 +133,104 @@ class ArisTokenizer:
     def plan_id(self) -> Optional[int]:
         return self.get_optional_token_id("<|plan|>")
 
+    def _refresh_special_cache(self) -> None:
+        decoder = self._tokenizer.get_added_tokens_decoder()
+        key = tuple(sorted((tid, tok.content) for tid, tok in decoder.items() if getattr(tok, "special", False)))
+        if key == self._special_cache_key:
+            return
+        tokens = [content for _, content in key if content]
+        tokens_sorted = sorted(set(tokens), key=len, reverse=True)
+        self._special_cache_key = key
+        self._special_tokens_list = tokens_sorted
+        self._special_tokens_set = set(tokens_sorted)
+        if tokens_sorted:
+            self._special_pattern = re.compile("(" + "|".join(re.escape(t) for t in tokens_sorted) + ")")
+        else:
+            self._special_pattern = None
+
     @property
     def registered_special_tokens(self) -> List[str]:
         """Returns all special token strings actually registered inside the loaded tokenizer."""
-        decoder = self._tokenizer.get_added_tokens_decoder()
-        return [tok.content for tok in decoder.values() if getattr(tok, "special", False)]
+        self._refresh_special_cache()
+        return list(self._special_tokens_list)
 
     @property
     def vocab_size(self) -> int:
         return self._tokenizer.get_vocab_size()
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
-        """Encodes string to token IDs preserving exact whitespace."""
+    def _encode_plain_segment(self, text: str, base_offset: int = 0) -> Tuple[List[int], List[Tuple[int, int]]]:
+        """
+        Encodes `text` as plain bytes/subwords WITHOUT emitting any registered special token ID
+        and WITHOUT mutating text (no zero-width separator injection; 100% lossless round-trip).
+        Splits any literal match of a registered special token into non-special sub-pieces.
+        """
+        self._refresh_special_cache()
+        pattern = self._special_pattern
+        if pattern is None or not text:
+            if not text:
+                return [], []
+            enc = self._tokenizer.encode(text, add_special_tokens=False)
+            return list(enc.ids), [(s + base_offset, e + base_offset) for s, e in enc.offsets]
+
+        ids: List[int] = []
+        offsets: List[Tuple[int, int]] = []
+        special_set = self._special_tokens_set
+        cursor = base_offset
+        for part in pattern.split(text):
+            if not part:
+                continue
+            if part in special_set:
+                if len(part) == 1:
+                    # Single-char special token cannot be split further; map to unk_id safely.
+                    ids.append(self.unk_id)
+                    offsets.append((cursor, cursor + 1))
+                else:
+                    # Guard head char in case it is itself registered as a 1-char special token.
+                    if part[0] in special_set:
+                        ids.append(self.unk_id)
+                        offsets.append((cursor, cursor + 1))
+                    else:
+                        head_enc = self._tokenizer.encode(part[0], add_special_tokens=False)
+                        ids.extend(head_enc.ids)
+                        offsets.extend((s + cursor, e + cursor) for s, e in head_enc.offsets)
+                    tail_ids, tail_offs = self._encode_plain_segment(part[1:], base_offset=cursor + 1)
+                    ids.extend(tail_ids)
+                    offsets.extend(tail_offs)
+            else:
+                enc = self._tokenizer.encode(part, add_special_tokens=False)
+                ids.extend(enc.ids)
+                offsets.extend((s + cursor, e + cursor) for s, e in enc.offsets)
+            cursor += len(part)
+        return ids, offsets
+
+    def encode(
+        self,
+        text: str,
+        add_special_tokens: bool = False,
+        allow_special: bool = False,
+    ) -> List[int]:
+        """
+        Encodes string to token IDs preserving exact whitespace.
+        By default (`allow_special=False`), literal special token strings inside `text`
+        (e.g. `<|im_end|>`, `<|tool_call|>`, `<|endoftext|>`) are encoded as plain text
+        so untrusted web/user/tool content can NEVER forge live control token IDs.
+        Pass `allow_special=True` ONLY when intentionally encoding trusted protocol wrappers.
+        """
         if not text:
             return []
-        encoding = self._tokenizer.encode(text)
-        ids = encoding.ids
+        if allow_special:
+            ids = list(self._tokenizer.encode(text, add_special_tokens=False).ids)
+        else:
+            ids, _ = self._encode_plain_segment(text, base_offset=0)
         if add_special_tokens:
             ids = [self.bos_id] + ids + [self.eos_id]
         return ids
 
-    def encode_with_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+    def encode_with_offsets(
+        self,
+        text: str,
+        allow_special: bool = False,
+    ) -> Tuple[List[int], List[Tuple[int, int]]]:
         """
         Encodes text and returns (token_ids, character_offsets), where each offset is the
         (start, end) character span in `text` covered by that token. Used to align
@@ -156,8 +238,10 @@ class ArisTokenizer:
         """
         if not text:
             return [], []
-        encoding = self._tokenizer.encode(text)
-        return list(encoding.ids), [tuple(o) for o in encoding.offsets]
+        if allow_special:
+            encoding = self._tokenizer.encode(text)
+            return list(encoding.ids), [tuple(o) for o in encoding.offsets]
+        return self._encode_plain_segment(text, base_offset=0)
 
     def _neutralize_special_tokens(self, text: str) -> str:
         """
@@ -214,7 +298,7 @@ class ArisTokenizer:
         if add_generation_prompt:
             formatted_text += self.generation_prefix("assistant")
 
-        return self.encode(formatted_text, add_special_tokens=False)
+        return self.encode(formatted_text, add_special_tokens=False, allow_special=True)
 
     def decode(
         self,

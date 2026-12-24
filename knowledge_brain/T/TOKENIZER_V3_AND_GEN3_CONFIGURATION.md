@@ -84,3 +84,15 @@ Audited across **7,874 real manifest samples** spanning Code (MBPP), Math (GSM8K
 | **Retention in 384 Window** | 76.53% | **78.49%** | Explains the 23.5% drops in Gen 2 |
 | **Retention in 1,024 Window**| — | **83.48%** | **83.48% fit with zero context shrinking** |
 | **Residual Truncation (>1024)**| — | **16.52%** | Long 8-12 turn Magpie dialogues |
+
+---
+
+## 4. Security & Integrity Update — Fix #1: Fail-Closed Plain Encoding
+
+- **Root Cause**: `ArisTokenizer.encode()` and `encode_with_offsets()` previously called `self._tokenizer.encode(text)` directly, allowing literal `<|im_end|>`, `<|im_start|>`, `<|tool_call|>`, or `<|endoftext|>` inside untrusted raw web text, user inputs, or tool outputs to emit live control token IDs.
+- **Fix**:
+  - `encode(..., allow_special=False)` and `encode_with_offsets(..., allow_special=False)` in [bpe_tokenizer.py](file:///d:/Axinix%20Projects/AR.I.S/aris/tokenizer/bpe_tokenizer.py) now default to **fail-closed plain encoding** via cached `_refresh_special_cache()` + `_encode_plain_segment()` (splits literal special-token strings losslessly with **zero `U+200B` corruption**, guards 1-char head tokens, and enforces `add_special_tokens=False` on internal calls).
+  - Updated all verified trusted protocol callers (`encode_chat`, `pipeline_v2.py`, `synthetic_stream.py`, `deliberation.py`, `eval_harness_v2.py`, `induction_diagnostic_v2.py`) to pass `allow_special=True` explicitly, and split tool outputs (`allow_special=False`) from `<|tool_response|>` (`allow_special=True`).
+- **Verification**:
+  - Second confirmation by `red-team-hacker`: **`SATISFIED`** (caught and fixed `eval_harness_v2.py:455` regression, latent 1-char special head bypass in `_encode_plain_segment`, and internal `add_special_tokens=False`).
+  - Non-mocked milestone suite: `tests/test_fix1_special_token_safety.py` + `tests/test_tokenizer_v3.py` + `tests/test_web_stream.py` + `tests/test_pretraining_audit_fixes.py` (**24/24 passed**).

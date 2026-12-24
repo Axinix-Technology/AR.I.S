@@ -102,9 +102,9 @@ def test_audit_03_and_08_assistant_header_masked_and_no_left_slice(tmp_path: Pat
     pipe.total_dropped_sequences = 0
 
     inp, tgt = pipe._shrink_context_and_tokenize("What is 2 + 2?", "4", "general")
-    u_toks = tok.encode(tok.format_chat_message("user", "What is 2 + 2?"), add_special_tokens=False)
-    h_toks = tok.encode(tok.generation_prefix("assistant"), add_special_tokens=False)
-    b_toks = tok.encode("4<|im_end|>\n", add_special_tokens=False)
+    u_toks = tok.encode(tok.format_chat_message("user", "What is 2 + 2?"), add_special_tokens=False, allow_special=True)
+    h_toks = tok.encode(tok.generation_prefix("assistant"), add_special_tokens=False, allow_special=True)
+    b_toks = tok.encode("4<|im_end|>\n", add_special_tokens=False, allow_special=True)
 
     assert inp.tolist() == u_toks + h_toks + b_toks
     # Both user prompt AND `<|im_start|>assistant\n` header MUST be -100 in SFT mode
@@ -114,8 +114,8 @@ def test_audit_03_and_08_assistant_header_masked_and_no_left_slice(tmp_path: Pat
     # SyntheticStreamGenerator must ALSO mask assistant header in SFT and never chop `<|im_start|>`
     gen = SyntheticStreamGenerator(seed=42)
     s_inp, s_tgt = gen.pack_synthetic_sequence(tok, max_seq_len=128, pretrain_mode=False)
-    assert s_inp[: len(tok.encode("<|im_start|>user\n", add_special_tokens=False))] == tok.encode(
-        "<|im_start|>user\n", add_special_tokens=False
+    assert s_inp[: len(tok.encode("<|im_start|>user\n", add_special_tokens=False, allow_special=True))] == tok.encode(
+        "<|im_start|>user\n", add_special_tokens=False, allow_special=True
     )
     # Count supervised tokens: must equal sum of assistant body tokens only (never assistant headers)
     sup_count = sum(1 for t in s_tgt if t != -100)

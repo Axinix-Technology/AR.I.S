@@ -545,8 +545,8 @@ class AutonomousDeliberationEngine:
                 else:
                     accumulated_ids.extend(step_gen_ids)
 
-                obs_text = f"{tool_output}<|tool_response|>"
-                obs_ids = self.tokenizer.encode(obs_text, add_special_tokens=False)
+                obs_ids = self.tokenizer.encode(str(tool_output), add_special_tokens=False, allow_special=False)
+                obs_ids.extend(self.tokenizer.encode("<|tool_response|>", add_special_tokens=False, allow_special=True))
                 accumulated_ids.extend(obs_ids)
                 if len(accumulated_ids) >= model_max_seq or step_idx + 1 >= steps_limit:
                     break

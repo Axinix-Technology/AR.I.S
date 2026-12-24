@@ -584,7 +584,7 @@ def run_held_out_templates_eval(
 
             # ChatML prompt join
             chatml_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-            p_ids = tokenizer.encode(chatml_prompt, add_special_tokens=False)
+            p_ids = tokenizer.encode(chatml_prompt, add_special_tokens=False, allow_special=True)
 
             target_score, target_first_token = score_candidate_completion(model, p_ids, target_val, tokenizer, device)
             distractor_scores = [

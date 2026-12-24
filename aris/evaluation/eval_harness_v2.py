@@ -389,12 +389,12 @@ class ArisEvalHarnessV2:
             if hasattr(self.tokenizer, "generation_prefix")
             else "<|im_start|>assistant\n"
         )
-        a_header_toks = self.tokenizer.encode(asst_prefix, add_special_tokens=False)
+        a_header_toks = self.tokenizer.encode(asst_prefix, add_special_tokens=False, allow_special=True)
 
         for prompt, resp in pairs[:max_samples]:
             u_chat = self.tokenizer.format_chat_message("user", prompt)
-            u_toks = self.tokenizer.encode(u_chat, add_special_tokens=False)
-            a_body_toks = self.tokenizer.encode(f"{resp}<|im_end|>\n", add_special_tokens=False)
+            u_toks = self.tokenizer.encode(u_chat, add_special_tokens=False, allow_special=True)
+            a_body_toks = self.tokenizer.encode(f"{resp}<|im_end|>\n", add_special_tokens=False, allow_special=True)
             a_toks = a_header_toks + a_body_toks
 
             full_seq = (u_toks + a_toks)[:max_len]
@@ -452,7 +452,7 @@ class ArisEvalHarnessV2:
             else:
                 text = before
                 break
-        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        ids = self.tokenizer.encode(text, add_special_tokens=False, allow_special=True)
         return self.tokenizer.decode(ids, skip_special_tokens=True).strip()
 
     @torch.no_grad()
@@ -490,17 +490,18 @@ class ArisEvalHarnessV2:
             else "<|im_start|>assistant\n"
         )
         u_chat = self.tokenizer.format_chat_message("user", prompt)
-        input_ids = self.tokenizer.encode(u_chat + asst_prefix, add_special_tokens=False)
+        input_ids = self.tokenizer.encode(u_chat + asst_prefix, add_special_tokens=False, allow_special=True)
 
         if len(input_ids) > max_prompt_tokens:
             empty_shell = self.tokenizer.format_chat_message("user", "") + asst_prefix
-            shell_len = len(self.tokenizer.encode(empty_shell, add_special_tokens=False))
+            shell_len = len(self.tokenizer.encode(empty_shell, add_special_tokens=False, allow_special=True))
             body_budget = max(1, max_prompt_tokens - shell_len)
-            prompt_toks = self.tokenizer.encode(prompt, add_special_tokens=False)[:body_budget]
+            prompt_toks = self.tokenizer.encode(prompt, add_special_tokens=False, allow_special=False)[:body_budget]
             trimmed_prompt = self.tokenizer.decode(prompt_toks, skip_special_tokens=True)
             input_ids = self.tokenizer.encode(
                 self.tokenizer.format_chat_message("user", trimmed_prompt) + asst_prefix,
                 add_special_tokens=False,
+                allow_special=True,
             )
             if len(input_ids) > max_prompt_tokens:
                 input_ids = input_ids[:max_prompt_tokens]
@@ -556,7 +557,8 @@ class ArisEvalHarnessV2:
                         accum_ids.extend(step_slice[:cut_pos])
                     except ValueError:
                         accum_ids.extend(step_slice)
-                    accum_ids.extend(self.tokenizer.encode(f"{tool_out}<|tool_response|>", add_special_tokens=False))
+                    accum_ids.extend(self.tokenizer.encode(str(tool_out), add_special_tokens=False, allow_special=False))
+                    accum_ids.extend(self.tokenizer.encode("<|tool_response|>", add_special_tokens=False, allow_special=True))
                     stopped_on_token = False
                     if len(accum_ids) < max_seq_len and step_idx + 1 < steps:
                         continue

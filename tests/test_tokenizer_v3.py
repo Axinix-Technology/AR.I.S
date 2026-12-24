@@ -37,7 +37,7 @@ def test_v3_special_tokens_single_ids(tok_v3):
     ]
     for token in expected_tokens:
         tok_id = tok_v3.get_token_id(token)
-        encoded = tok_v3.encode(token, add_special_tokens=False)
+        encoded = tok_v3.encode(token, add_special_tokens=False, allow_special=True)
         assert len(encoded) == 1, f"Token {token} should encode to 1 ID, got {encoded}"
         assert encoded[0] == tok_id, f"Token ID mismatch: {encoded[0]} != {tok_id}"
 
@@ -56,6 +56,6 @@ def test_v3_lossless_roundtrip_diverse(tok_v3):
         "Tamil test: வணக்கம் உலகம்! 🚀✨",
     ]
     for text in samples:
-        encoded = tok_v3.encode(text, add_special_tokens=False)
+        encoded = tok_v3.encode(text, add_special_tokens=False, allow_special=True)
         decoded = tok_v3.decode(encoded, skip_special_tokens=False)
         assert decoded == text, f"Fidelity error!\nOriginal: {repr(text)}\nDecoded:  {repr(decoded)}"
