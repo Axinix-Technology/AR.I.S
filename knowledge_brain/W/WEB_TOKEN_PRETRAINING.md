@@ -31,5 +31,6 @@ python run.py eval --checkpoint models/aris_lm_clean_gen3_web_pretrain_10x.pt --
 
 ---
 
-## Related Bug Fix
+## Related Fixes
 - Fixed `UnboundLocalError` in `ArisDataPipelineV2._iter_hotpotqa()` (`aris/data/pipeline_v2.py`), where `self.check_13gram_contamination(q, ctx_str, ans)` was called before `ctx_str` was constructed. Moved the check to immediately after `ctx_str = "\n".join(ctx_parts)`.
+- Added `_cuda_supports_native_bf16()` in `aris/training/trainer.py` to require SM80+ hardware (and `including_emulation=False` where supported) so Tesla T4 (SM75) runs fast native `float16` Tensor Cores + `GradScaler` instead of software-emulated `bfloat16` (which capped throughput at ~4,120 tok/s).

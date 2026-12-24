@@ -34,6 +34,23 @@ from ..data.pipeline_v2 import ArisDataPipelineV2, build_or_load_13gram_hashes
 from ..data.web_stream import WebTokenPipeline
 
 
+def _cuda_supports_native_bf16() -> bool:
+    """
+    Returns True only when CUDA hardware supports native bfloat16 Tensor Cores (SM80+ Ampere/Hopper).
+    Avoids PyTorch >=2.4 silently selecting software-emulated bfloat16 on Turing GPUs (e.g. Tesla T4 SM75),
+    which are much faster with native float16 Tensor Cores + GradScaler.
+    """
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(0)
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def _make_grad_scaler(enabled: bool):
     """Creates a GradScaler compatible with both PyTorch >=2.3 and 2.0-2.2."""
     if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
@@ -560,14 +577,18 @@ class ArisTrainer:
             # Print Explicit LR & Token Budget Launch Banner
             budget_cfg.print_launch_banner()
 
-            # 8. Mixed Precision Scaler
-            amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+            # 8. Mixed Precision Scaler (native bfloat16 on SM80+, native float16 + GradScaler on SM75/T4)
+            amp_dtype = torch.bfloat16 if (device.type == "cuda" and _cuda_supports_native_bf16()) else torch.float16
             use_amp = (device.type == "cuda")
             scaler = _make_grad_scaler(enabled=(use_amp and amp_dtype == torch.float16))
             if loaded_scaler_state is not None and scaler.is_enabled():
                 scaler.load_state_dict(loaded_scaler_state)
 
-            print(f"Precision:           {'AMP ' + str(amp_dtype) if use_amp else 'Float32 FP32'}")
+            if device.type == "cuda":
+                cc_major, cc_minor = torch.cuda.get_device_capability(0)
+                print(f"Precision:           AMP {amp_dtype} (GPU SM{cc_major}{cc_minor}, GradScaler={scaler.is_enabled()})")
+            else:
+                print("Precision:           Float32 FP32")
             print("=" * 105)
             print(f"{'Step':8} | {'Loss':8} | {'LR':10} | {'GradNorm':9} | {'Throughput':14} | {'Tokens Done':14} | {'Progress':9} | {'ETA':10}")
             print("-" * 105)

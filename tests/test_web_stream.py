@@ -189,3 +189,17 @@ def test_hotpotqa_ctx_str_defined_before_decontam():
             decontam_line = node.lineno
     assert assign_line is not None and decontam_line is not None
     assert assign_line < decontam_line, f"ctx_str assigned at line {assign_line} must precede decontam check at line {decontam_line}"
+
+
+def test_native_bf16_guard_rejects_t4_sm75(monkeypatch):
+    """Ensure Tesla T4 (SM75) selects native FP16 instead of software-emulated BF16."""
+    from aris.training import trainer as trainer_mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (7, 5))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **kwargs: True)
+    assert trainer_mod._cuda_supports_native_bf16() is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (8, 0))
+    assert trainer_mod._cuda_supports_native_bf16() is True
+
