@@ -520,6 +520,7 @@ class AutonomousDeliberationEngine:
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
                 eos_id=self.tokenizer.im_end_id,
+                pad_id=self.tokenizer.pad_id,
             )
             step_gen_ids = output_tensor[0][len(accumulated_ids):].tolist()
             if not step_gen_ids:

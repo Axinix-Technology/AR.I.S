@@ -476,8 +476,12 @@ class ArisEvalHarnessV2:
         """
         from aris.core.deliberation import AutonomousDeliberationEngine
 
-        stop_id = stop_token_id if stop_token_id is not None else getattr(self.tokenizer, "im_end_id", 5)
-        pad_id = getattr(self.tokenizer, "pad_id", 0)
+        stop_id = stop_token_id if stop_token_id is not None else self.tokenizer.im_end_id
+        pad_id = self.tokenizer.pad_id
+        if not isinstance(stop_id, int) or isinstance(stop_id, bool) or stop_id < 0:
+            raise ValueError(f"generate_greedy requires a valid non-negative int stop_id, got {stop_id!r}")
+        if not isinstance(pad_id, int) or isinstance(pad_id, bool) or pad_id < 0:
+            raise ValueError(f"generate_greedy requires a valid non-negative int pad_id, got {pad_id!r}")
         max_seq_len = max(2, int(getattr(self.model.config, "max_seq_len", 384)))
         effective_new_tokens = max(0, min(int(max_new_tokens), max_seq_len - 1))
         if effective_new_tokens == 0:

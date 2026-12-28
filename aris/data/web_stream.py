@@ -122,16 +122,42 @@ class WebTokenPipeline(IterableDataset):
         self.corpus_sup_tokens: Dict[str, int] = {"web": 0}
 
     def _resolve_eos_id(self) -> int:
+        vocab_size = getattr(self.tokenizer, "vocab_size", None)
+        if not (isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0):
+            vocab_size = None
+        pad_id = None
+        try:
+            cand_pad = getattr(self.tokenizer, "pad_id", None)
+            if isinstance(cand_pad, int) and not isinstance(cand_pad, bool) and cand_pad >= 0:
+                pad_id = cand_pad
+        except KeyError:
+            pad_id = None
+
+        def _is_valid_eos(tid: Any) -> bool:
+            if not isinstance(tid, int) or isinstance(tid, bool) or tid < 0:
+                return False
+            if pad_id is not None and tid == pad_id:
+                return False
+            if vocab_size is not None and tid >= vocab_size:
+                return False
+            return True
+
         if hasattr(self.tokenizer, "get_optional_token_id"):
             for name in ("<|endoftext|>", "<|eos|>", "<|im_end|>"):
                 tid = self.tokenizer.get_optional_token_id(name)
-                if tid is not None:
-                    return int(tid)
-        for attr in ("eos_token_id", "im_end_id"):
-            tid = getattr(self.tokenizer, attr, None)
-            if isinstance(tid, int) and tid >= 0:
+                if _is_valid_eos(tid):
+                    return tid
+        for attr in ("eos_token_id", "eos_id", "im_end_id"):
+            try:
+                tid = getattr(self.tokenizer, attr, None)
+            except KeyError:
+                continue
+            if _is_valid_eos(tid):
                 return tid
-        return 2
+        raise KeyError(
+            "Could not resolve a valid document-separator EOS token ID from tokenizer "
+            "(checked '<|endoftext|>', '<|eos|>', '<|im_end|>', and attributes eos_token_id/eos_id/im_end_id)."
+        )
 
     def _seeded_perm(self, n: int, *salt: Any) -> List[int]:
         idx = list(range(n))

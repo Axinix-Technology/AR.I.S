@@ -311,11 +311,14 @@ class ArisDataPipelineV2(IterableDataset):
         self.total_decontaminated_sequences = 0
         self._has_saved_state = False
 
-        # Resolve special token ID for <|im_end|>
-        try:
-            self.im_end_id = self.tokenizer.get_token_id("<|im_end|>")
-        except (AttributeError, KeyError):
-            self.im_end_id = 5
+        # Resolve special token ID for <|im_end|> (fail loudly rather than guessing ID 5)
+        raw_im_end = self.tokenizer.get_token_id("<|im_end|>")
+        if not isinstance(raw_im_end, int) or isinstance(raw_im_end, bool) or raw_im_end < 0:
+            raise ValueError(f"Invalid '<|im_end|>' token ID from tokenizer: {raw_im_end!r}")
+        vocab_size = getattr(self.tokenizer, "vocab_size", None)
+        if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0 and raw_im_end >= vocab_size:
+            raise ValueError(f"'<|im_end|>' token ID ({raw_im_end}) must be < vocab_size ({vocab_size}).")
+        self.im_end_id = raw_im_end
 
         # Load Manifest Entries
         self.train_entries = get_manifest_entries(role="train")

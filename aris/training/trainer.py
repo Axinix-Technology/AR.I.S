@@ -608,7 +608,11 @@ class ArisTrainer:
             step_window_tokens = 0
             step_window_start = time.time()
 
-            pad_id = getattr(cfg, "pad_token_id", 0)
+            pad_id = int(tokenizer.pad_id)
+            if cfg.pad_token_id != pad_id:
+                raise ValueError(
+                    f"Tokenizer pad_id ({pad_id}) does not match model config pad_token_id ({cfg.pad_token_id})."
+                )
             prefetcher = _AsyncStepPrefetcher(
                 pipeline=pipeline,
                 start_step=start_step,

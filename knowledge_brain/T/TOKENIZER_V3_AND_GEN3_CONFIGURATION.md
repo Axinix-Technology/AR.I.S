@@ -96,3 +96,19 @@ Audited across **7,874 real manifest samples** spanning Code (MBPP), Math (GSM8K
 - **Verification**:
   - Second confirmation by `red-team-hacker`: **`SATISFIED`** (caught and fixed `eval_harness_v2.py:455` regression, latent 1-char special head bypass in `_encode_plain_segment`, and internal `add_special_tokens=False`).
   - Non-mocked milestone suite: `tests/test_fix1_special_token_safety.py` + `tests/test_tokenizer_v3.py` + `tests/test_web_stream.py` + `tests/test_pretraining_audit_fixes.py` (**24/24 passed**).
+
+---
+
+## 5. Security & Integrity Update — Fix #2: Fail-Loud Token ID Resolution
+
+- **Root Cause**: Multiple core paths silently fell back to hardcoded token IDs (`return 2` in `web_stream.py` — which is `<|bos|>`, not EOS; `self.im_end_id = 5` in `pipeline_v2.py`; `5`/`0` in `eval_harness_v2.py`; `eos_id=3, pad_id=0` in `generation.py`; `pad_id=0` in `trainer.py`).
+- **Fix**:
+  - [web_stream.py](file:///d:/Axinix%20Projects/AR.I.S/aris/data/web_stream.py): `_resolve_eos_id()` raises `KeyError` loudly if no valid non-bool, non-negative, non-`pad_id`, in-vocab EOS exists.
+  - [pipeline_v2.py](file:///d:/Axinix%20Projects/AR.I.S/aris/data/pipeline_v2.py): validates `<|im_end|>` is a non-bool, non-negative, in-vocab `int` (no `5` fallback).
+  - [eval_harness_v2.py](file:///d:/Axinix%20Projects/AR.I.S/aris/evaluation/eval_harness_v2.py): validates `stop_id` and `pad_id` before `int()` coercion and before the `max_new_tokens == 0` early return.
+  - [generation.py](file:///d:/Axinix%20Projects/AR.I.S/aris/inference/generation.py): resolves `None` defaults from `model.config` and enforces non-bool, non-negative, `< vocab_size` checks.
+  - [deliberation.py](file:///d:/Axinix%20Projects/AR.I.S/aris/core/deliberation.py): passes `pad_id=self.tokenizer.pad_id` explicitly.
+  - [trainer.py](file:///d:/Axinix%20Projects/AR.I.S/aris/training/trainer.py): uses `tokenizer.pad_id` and fails loudly if `cfg.pad_token_id != tokenizer.pad_id`.
+- **Verification**:
+  - Second confirmation by `red-team-hacker`: **`SATISFIED`** (caught and fixed `bool` coercion in `eval_harness_v2.py`, missing `vocab_size` upper bounds in `generation.py`, `pad_id`/OOB EOS in `web_stream.py`, and `bool`/negative guard in `pipeline_v2.py`).
+  - Non-mocked milestone suite: `tests/test_fix2_fail_loud_token_ids.py` + `tests/test_fix1_special_token_safety.py` + `tests/test_web_stream.py` + `tests/test_preflight_pipeline.py` (**29/29 passed**).

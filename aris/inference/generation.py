@@ -29,8 +29,8 @@ class ArisInferenceEngine:
         top_k: int = 40,
         top_p: float = 0.9,
         repetition_penalty: float = 1.15,
-        eos_id: int = 3,
-        pad_id: int = 0,
+        eos_id: Optional[int] = None,
+        pad_id: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Generates tokens using KV Caching and per-sequence EOS tracking.
@@ -40,6 +40,20 @@ class ArisInferenceEngine:
         Returns:
             (Batch, PromptLen + GeneratedLen) LongTensor
         """
+        if eos_id is None:
+            eos_id = getattr(getattr(model, "config", None), "eos_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(getattr(model, "config", None), "pad_token_id", None)
+        if not isinstance(eos_id, int) or isinstance(eos_id, bool) or eos_id < 0:
+            raise ValueError(f"ArisInferenceEngine.generate requires a valid non-negative int eos_id, got {eos_id!r}")
+        if not isinstance(pad_id, int) or isinstance(pad_id, bool) or pad_id < 0:
+            raise ValueError(f"ArisInferenceEngine.generate requires a valid non-negative int pad_id, got {pad_id!r}")
+        vocab_size = getattr(getattr(model, "config", None), "vocab_size", None)
+        if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0:
+            if eos_id >= vocab_size:
+                raise ValueError(f"eos_id ({eos_id}) must be < model vocab_size ({vocab_size}).")
+            if pad_id >= vocab_size:
+                raise ValueError(f"pad_id ({pad_id}) must be < model vocab_size ({vocab_size}).")
         if input_ids.dim() != 2 or input_ids.size(0) < 1 or input_ids.size(1) < 1:
             raise ValueError(
                 f"ArisInferenceEngine.generate expects non-empty 2D (Batch, PromptLen) input_ids, got shape {tuple(input_ids.shape)}"
