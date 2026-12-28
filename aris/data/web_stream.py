@@ -75,6 +75,14 @@ class WebTokenPipeline(IterableDataset):
         max_epochs: Optional[int] = None,
     ):
         super().__init__()
+        if not isinstance(max_seq_len, int) or isinstance(max_seq_len, bool) or max_seq_len < 1:
+            raise ValueError(f"max_seq_len must be a positive integer >= 1, got {max_seq_len!r}")
+        if not isinstance(min_doc_chars, int) or isinstance(min_doc_chars, bool) or min_doc_chars < 0:
+            raise ValueError(f"min_doc_chars must be a non-negative integer, got {min_doc_chars!r}")
+        if max_epochs is not None and (
+            not isinstance(max_epochs, int) or isinstance(max_epochs, bool) or max_epochs < 1
+        ):
+            raise ValueError(f"max_epochs must be None or a positive integer >= 1, got {max_epochs!r}")
         self.tokenizer = tokenizer
         self.max_seq_len = max_seq_len
         self.data_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("ARIS_DATA_DIR", BASE_DIR))
@@ -343,6 +351,8 @@ class WebTokenPipeline(IterableDataset):
         """Serializes exact cursor and carry state for bit-identical O(1) resumption."""
         return {
             "pipeline_type": "web_tokens",
+            "vocab_size": getattr(self.tokenizer, "vocab_size", None),
+            "num_shards": len(self.shard_paths),
             "cursor": dict(self.cursor),
             "carry_tokens": list(self._carry_tokens),
             "carry_is_doc_start": bool(self._carry_is_doc_start),
@@ -357,16 +367,94 @@ class WebTokenPipeline(IterableDataset):
         }
 
     def set_state(self, state: Dict[str, Any]) -> None:
-        """Restores exact cursor and carry state."""
-        if "cursor" in state:
-            self.cursor = {k: int(v) for k, v in state["cursor"].items()}
-        self._carry_tokens = list(state.get("carry_tokens", []))
-        self._carry_is_doc_start = bool(state.get("carry_is_doc_start", True))
-        self.total_docs_yielded = int(state.get("total_docs_yielded", 0))
-        self.total_tokens_yielded = int(state.get("total_tokens_yielded", 0))
-        self.total_packed_sequences_yielded = int(state.get("total_packed_sequences_yielded", 0))
-        self.total_decontaminated_sequences = int(state.get("total_decontaminated_sequences", 0))
-        self.total_dropped_sequences = int(state.get("total_dropped_sequences", 0))
-        self.corpus_seq_counts = dict(state.get("corpus_seq_counts", {"web": 0}))
-        self.corpus_non_pad_tokens = dict(state.get("corpus_non_pad_tokens", {"web": 0}))
-        self.corpus_sup_tokens = dict(state.get("corpus_sup_tokens", {"web": 0}))
+        """Restores exact cursor and carry state with strict fail-loud validation."""
+        if not isinstance(state, dict):
+            raise ValueError(f"state must be a dict, got {type(state).__name__}")
+        p_type = state.get("pipeline_type")
+        if p_type is not None and p_type != "web_tokens":
+            raise ValueError(f"Incompatible pipeline_type in state: expected 'web_tokens', got {p_type!r}")
+
+        cur_vocab = getattr(self.tokenizer, "vocab_size", None)
+        state_vocab = state.get("vocab_size")
+        if state_vocab is not None:
+            if not isinstance(state_vocab, int) or isinstance(state_vocab, bool):
+                raise ValueError(f"state['vocab_size'] must be an int, got {state_vocab!r}")
+            if cur_vocab is not None and state_vocab != cur_vocab:
+                raise ValueError(
+                    f"Tokenizer vocab_size mismatch in state: state={state_vocab}, current={cur_vocab}"
+                )
+        state_shards = state.get("num_shards")
+        if state_shards is not None:
+            if not isinstance(state_shards, int) or isinstance(state_shards, bool):
+                raise ValueError(f"state['num_shards'] must be an int, got {state_shards!r}")
+            if state_shards != len(self.shard_paths):
+                raise ValueError(
+                    f"Shard count mismatch in state: state={state_shards}, current={len(self.shard_paths)}"
+                )
+
+        raw_cursor = state.get("cursor")
+        if not isinstance(raw_cursor, dict):
+            raise ValueError("state['cursor'] must be a dict")
+        required_keys = ("epoch", "file_idx", "rg_idx", "row_idx")
+        missing = [k for k in required_keys if k not in raw_cursor]
+        if missing:
+            raise ValueError(f"state['cursor'] missing required keys: {missing}")
+
+        def _req_int(val: Any, name: str, min_val: int) -> int:
+            if not isinstance(val, int) or isinstance(val, bool) or val < min_val:
+                raise ValueError(f"{name} must be an int >= {min_val}, got {val!r}")
+            return val
+
+        new_cursor = {
+            "epoch": _req_int(raw_cursor["epoch"], "cursor['epoch']", 1),
+            "file_idx": _req_int(raw_cursor["file_idx"], "cursor['file_idx']", 0),
+            "rg_idx": _req_int(raw_cursor["rg_idx"], "cursor['rg_idx']", 0),
+            "row_idx": _req_int(raw_cursor["row_idx"], "cursor['row_idx']", 0),
+        }
+        if new_cursor["file_idx"] >= len(self.shard_paths):
+            raise ValueError(
+                f"cursor['file_idx'] ({new_cursor['file_idx']}) out of range for {len(self.shard_paths)} shard(s)"
+            )
+
+        raw_carry = state.get("carry_tokens", [])
+        if not isinstance(raw_carry, (list, tuple)):
+            raise ValueError(f"state['carry_tokens'] must be a list or tuple, got {type(raw_carry).__name__}")
+        new_carry: List[int] = []
+        for idx, tid in enumerate(raw_carry):
+            t_int = _req_int(tid, f"carry_tokens[{idx}]", 0)
+            if cur_vocab is not None and t_int >= cur_vocab:
+                raise ValueError(f"carry_tokens[{idx}]={t_int} >= vocab_size ({cur_vocab})")
+            new_carry.append(t_int)
+
+        raw_is_start = state.get("carry_is_doc_start", True)
+        if not isinstance(raw_is_start, bool):
+            raise ValueError(f"state['carry_is_doc_start'] must be bool, got {raw_is_start!r}")
+
+        new_docs = _req_int(state.get("total_docs_yielded", 0), "total_docs_yielded", 0)
+        new_tokens = _req_int(state.get("total_tokens_yielded", 0), "total_tokens_yielded", 0)
+        new_packed = _req_int(state.get("total_packed_sequences_yielded", 0), "total_packed_sequences_yielded", 0)
+        new_decontam = _req_int(state.get("total_decontaminated_sequences", 0), "total_decontaminated_sequences", 0)
+        new_dropped = _req_int(state.get("total_dropped_sequences", 0), "total_dropped_sequences", 0)
+
+        def _req_corpus_map(key: str) -> Dict[str, int]:
+            raw_map = state.get(key, {"web": 0})
+            if not isinstance(raw_map, dict):
+                raise ValueError(f"state[{key!r}] must be a dict, got {type(raw_map).__name__}")
+            return {str(k): _req_int(v, f"{key}[{k!r}]", 0) for k, v in raw_map.items()}
+
+        new_corpus_seq = _req_corpus_map("corpus_seq_counts")
+        new_corpus_non_pad = _req_corpus_map("corpus_non_pad_tokens")
+        new_corpus_sup = _req_corpus_map("corpus_sup_tokens")
+
+        # Commit atomically after all validations pass
+        self.cursor = new_cursor
+        self._carry_tokens = new_carry
+        self._carry_is_doc_start = raw_is_start
+        self.total_docs_yielded = new_docs
+        self.total_tokens_yielded = new_tokens
+        self.total_packed_sequences_yielded = new_packed
+        self.total_decontaminated_sequences = new_decontam
+        self.total_dropped_sequences = new_dropped
+        self.corpus_seq_counts = new_corpus_seq
+        self.corpus_non_pad_tokens = new_corpus_non_pad
+        self.corpus_sup_tokens = new_corpus_sup
