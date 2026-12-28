@@ -108,6 +108,10 @@ class ArisLM(nn.Module):
         _, T = input_ids.size()
         attn_mask = None
         if doc_ids is not None:
+            if doc_ids.shape != input_ids.shape:
+                raise ValueError(
+                    f"doc_ids shape {tuple(doc_ids.shape)} must match input_ids shape {tuple(input_ids.shape)}"
+                )
             pos_ids, attn_mask = self._build_doc_positions_and_mask(doc_ids)
             cos, sin = self.rope(seq_len=T, offset=0, position_ids=pos_ids)
         else:
@@ -163,16 +167,43 @@ class ArisLM(nn.Module):
         """
         Forward pass with optional KV Cache, targets, and packed-document isolation.
         """
+        if input_ids.dim() != 2:
+            raise ValueError(f"forward expects 2D (B, T) input_ids, got shape {tuple(input_ids.shape)}")
         B, T = input_ids.size()
         if kv_caches is not None and len(kv_caches) != len(self.blocks):
             raise ValueError(
                 f"kv_caches length ({len(kv_caches)}) must match num_layers ({len(self.blocks)})"
             )
+        if targets is not None and targets.shape != input_ids.shape:
+            raise ValueError(
+                f"targets shape {tuple(targets.shape)} must match input_ids shape {tuple(input_ids.shape)}"
+            )
+        if position_ids is not None:
+            if kv_caches is not None:
+                raise ValueError(
+                    "Explicit position_ids is not supported with pre-populated kv_caches; pass offset=past_len instead."
+                )
+            if offset != 0:
+                raise ValueError(
+                    f"Cannot combine non-zero offset ({offset}) with explicit position_ids."
+                )
+            if position_ids.dim() != 2 or position_ids.size(1) != T or position_ids.size(0) not in (1, B):
+                raise ValueError(
+                    f"position_ids shape {tuple(position_ids.shape)} incompatible with input_ids shape {tuple(input_ids.shape)}"
+                )
         attn_mask = None
         if doc_ids is not None:
+            if doc_ids.shape != input_ids.shape:
+                raise ValueError(
+                    f"doc_ids shape {tuple(doc_ids.shape)} must match input_ids shape {tuple(input_ids.shape)}"
+                )
             if kv_caches is not None:
                 raise ValueError(
                     "doc_ids isolation is not supported with pre-populated kv_caches (past keys have no stored doc_ids)."
+                )
+            if offset != 0:
+                raise ValueError(
+                    f"Cannot combine non-zero offset ({offset}) with doc_ids isolation."
                 )
             auto_pos, attn_mask = self._build_doc_positions_and_mask(doc_ids)
             if position_ids is None:
@@ -210,10 +241,13 @@ class ArisLM(nn.Module):
             # Shift so that tokens < n predict n (standard causal next-token prediction)
             shift_logits = logits[..., :-1, :].contiguous()
             shift_targets = targets[..., 1:].contiguous()
+            if doc_ids is not None and T > 1:
+                cross_doc = (doc_ids[:, 1:] != doc_ids[:, :-1]) | (doc_ids[:, 1:] < 0)
+                shift_targets = shift_targets.masked_fill(cross_doc, -100)
             flat_targets = shift_targets.view(-1)
             num_valid = (flat_targets != -100).sum()
             if num_valid == 0:
-                loss = (shift_logits.sum() * 0.0)
+                loss = torch.nan_to_num(shift_logits, nan=0.0, posinf=0.0, neginf=0.0).sum() * 0.0
             else:
                 loss = F.cross_entropy(
                     shift_logits.view(-1, self.config.vocab_size),
