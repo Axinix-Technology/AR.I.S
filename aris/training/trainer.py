@@ -286,6 +286,9 @@ class LrScheduleBudgetConfig:
         print("=" * 105)
 
 
+_MIN_GRAD_SCALE = 1e-4
+
+
 def get_cosine_lr(step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float) -> float:
     """Computes learning rate with linear warmup and cosine decay."""
     if step < warmup_steps:
@@ -493,6 +496,8 @@ class ArisTrainer:
             tokens_trained = 0
             non_pad_tokens_trained = 0
             loaded_scaler_state = None
+            resumed_last_lr: Optional[float] = None
+            resumed_total_steps: Optional[int] = None
 
             load_source = None
             if resume_from:
@@ -552,6 +557,8 @@ class ArisTrainer:
                     if "optimizer_state_dict" in ckpt:
                         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                     loaded_scaler_state = ckpt.get("scaler_state_dict")
+                    resumed_last_lr = ckpt.get("last_lr")
+                    resumed_total_steps = ckpt.get("total_steps")
                     start_step = ckpt.get("step", 0)
                     tokens_trained = ckpt.get("tokens_trained", start_step * tokens_per_step)
                     non_pad_tokens_trained = ckpt.get("non_pad_tokens_trained", 0)
@@ -583,6 +590,10 @@ class ArisTrainer:
             scaler = _make_grad_scaler(enabled=(use_amp and amp_dtype == torch.float16))
             if loaded_scaler_state is not None and scaler.is_enabled():
                 scaler.load_state_dict(loaded_scaler_state)
+                if not math.isfinite(float(scaler.get_scale())) or float(scaler.get_scale()) <= _MIN_GRAD_SCALE:
+                    raise ValueError(
+                        f"Checkpoint GradScaler scale ({scaler.get_scale()}) is <= {_MIN_GRAD_SCALE}; refusing to resume with zeroed gradients."
+                    )
 
             if device.type == "cuda":
                 cc_major, cc_minor = torch.cuda.get_device_capability(0)
@@ -626,8 +637,29 @@ class ArisTrainer:
             )
 
             try:
+                lr_transition_from: Optional[float] = None
+                lr_transition_steps = 0
+                if (
+                    start_step > 0
+                    and start_step < total_steps
+                    and resumed_last_lr is not None
+                    and resumed_total_steps is not None
+                    and int(resumed_total_steps) != int(total_steps)
+                ):
+                    raw_next_lr = get_cosine_lr(start_step, warmup_steps, total_steps, lr, min_lr)
+                    if raw_next_lr > float(resumed_last_lr) * 1.10:
+                        lr_transition_from = float(resumed_last_lr)
+                        lr_transition_steps = min(max(10, warmup_steps // 2), max(1, total_steps - start_step))
+                        print(
+                            f"  [LR Resume Guard] total_steps changed ({resumed_total_steps} -> {total_steps}); "
+                            f"ramping LR smoothly from {lr_transition_from:.2e} over {lr_transition_steps} steps to prevent AdamW shock."
+                        )
+
                 for step in range(start_step, total_steps):
                     curr_lr = get_cosine_lr(step, warmup_steps, total_steps, lr, min_lr)
+                    if lr_transition_from is not None and step < start_step + lr_transition_steps:
+                        alpha = float(step - start_step + 1) / float(lr_transition_steps)
+                        curr_lr = lr_transition_from + alpha * (curr_lr - lr_transition_from)
                     for param_group in optimizer.param_groups:
                         param_group["lr"] = curr_lr
 
@@ -649,6 +681,8 @@ class ArisTrainer:
                         if (step + 1) % save_every == 0 or (step + 1) == total_steps:
                             checkpoint_payload = {
                                 "step": step + 1,
+                                "total_steps": total_steps,
+                                "last_lr": curr_lr,
                                 "tokens_trained": tokens_trained,
                                 "non_pad_tokens_trained": non_pad_tokens_trained,
                                 "tokens_per_step": tokens_per_step,
@@ -706,7 +740,13 @@ class ArisTrainer:
                         # so GradScaler has no recorded inf checks and raises AssertionError. Instead we
                         # explicitly back the loss scale off by GradScaler's own backoff factor.
                         if scaler.is_enabled() and scaler_initialized:
-                            scaler.update(new_scale=float(scaler.get_scale() * scaler.get_backoff_factor()))
+                            next_scale = float(scaler.get_scale() * scaler.get_backoff_factor())
+                            if not math.isfinite(next_scale) or next_scale <= _MIN_GRAD_SCALE:
+                                raise RuntimeError(
+                                    f"GradScaler scale underflowed to {next_scale} (<= {_MIN_GRAD_SCALE}) at step {step + 1}; "
+                                    "aborting instead of silently zeroing gradients."
+                                )
+                            scaler.update(new_scale=next_scale)
                         if consecutive_nonfinite >= max_consecutive_nonfinite_steps:
                             raise RuntimeError(
                                 f"{consecutive_nonfinite} consecutive optimizer steps produced a non-finite loss "
@@ -719,12 +759,21 @@ class ArisTrainer:
                     step_skipped = False
                     if use_amp and amp_dtype == torch.float16:
                         prev_scale = float(scaler.get_scale())
+                        if not math.isfinite(prev_scale) or prev_scale <= _MIN_GRAD_SCALE:
+                            raise RuntimeError(
+                                f"GradScaler scale underflowed to {prev_scale} (<= {_MIN_GRAD_SCALE}) at step {step + 1}."
+                            )
                         scaler.unscale_(optimizer)
                         grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
                         grad_is_finite = math.isfinite(float(grad_norm))
                         scaler.step(optimizer)
                         scaler.update()
-                        step_skipped = (not grad_is_finite) or (float(scaler.get_scale()) < prev_scale)
+                        new_scale = float(scaler.get_scale())
+                        if not math.isfinite(new_scale) or new_scale <= _MIN_GRAD_SCALE:
+                            raise RuntimeError(
+                                f"GradScaler scale underflowed to {new_scale} (<= {_MIN_GRAD_SCALE}) after step {step + 1}."
+                            )
+                        step_skipped = (not grad_is_finite) or (new_scale < prev_scale)
                     else:
                         grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
                         grad_is_finite = math.isfinite(float(grad_norm))
@@ -772,6 +821,8 @@ class ArisTrainer:
                     if (step + 1) % save_every == 0 or (step + 1) == total_steps:
                         checkpoint_payload = {
                             "step": step + 1,
+                            "total_steps": total_steps,
+                            "last_lr": curr_lr,
                             "tokens_trained": tokens_trained,
                             "non_pad_tokens_trained": non_pad_tokens_trained,
                             "tokens_per_step": tokens_per_step,
