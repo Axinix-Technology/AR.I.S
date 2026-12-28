@@ -68,8 +68,8 @@ def _hash_13gram_ints(word_hashes: List[int], start: int) -> int:
 
 
 def _normalize_13gram_words(text: str) -> List[str]:
-    """Lowercases and strips punctuation so trailing commas/periods never defeat 13-gram matching."""
-    return re.findall(r"\w+", text.lower())
+    """Lowercases and strips non-operator punctuation while preserving math/code operators."""
+    return re.findall(r"\w+|[+\-*/=<>!&|^~%]+", text.lower())
 
 
 def hash_13gram(window: str) -> int:
@@ -430,9 +430,40 @@ class ArisDataPipelineV2(IterableDataset):
         3. If prompt+response cannot fit in max_seq_len, the example is safely dropped.
         4. In SFT mode, prompt tokens and external tool-result payloads are masked with -100.
         """
+        raw_prompt = "" if raw_prompt is None else raw_prompt
+        raw_response = "" if raw_response is None else raw_response
         asst_prefix_text = self.tokenizer.generation_prefix("assistant")
         asst_header_toks = self.tokenizer.encode(asst_prefix_text, add_special_tokens=False, allow_special=True)
-        asst_body_toks = self.tokenizer.encode(f"{raw_response}<|im_end|>\n", add_special_tokens=False, allow_special=True)
+        # Never allow raw dataset responses to inject arbitrary special tokens (e.g. <|im_end|>, <|eos|>, <|reserved_*|>).
+        # Only structured GSM8K tool-trace formatting is permitted to emit the allowlisted thought/tool tokens.
+        if corpus_type == "gsm8k":
+            allowed_gsm8k_toks = (
+                "<|thought|>",
+                "<|thought_end|>",
+                "<|tool_call|>",
+                "<|tool_result|>",
+                "<|tool_response|>",
+            )
+            allow_pat = re.compile("|".join(re.escape(t) for t in sorted(allowed_gsm8k_toks, key=len, reverse=True)))
+            body_content_toks: List[int] = []
+            pos = 0
+            for m in allow_pat.finditer(raw_response):
+                if m.start() > pos:
+                    body_content_toks.extend(
+                        self.tokenizer.encode(raw_response[pos:m.start()], add_special_tokens=False, allow_special=False)
+                    )
+                body_content_toks.extend(
+                    self.tokenizer.encode(m.group(0), add_special_tokens=False, allow_special=True)
+                )
+                pos = m.end()
+            if pos < len(raw_response):
+                body_content_toks.extend(
+                    self.tokenizer.encode(raw_response[pos:], add_special_tokens=False, allow_special=False)
+                )
+        else:
+            body_content_toks = self.tokenizer.encode(raw_response, add_special_tokens=False, allow_special=False)
+        asst_end_toks = self.tokenizer.encode("<|im_end|>\n", add_special_tokens=False, allow_special=True)
+        asst_body_toks = body_content_toks + asst_end_toks
         asst_toks = asst_header_toks + asst_body_toks
 
         empty_user_toks = self.tokenizer.encode(
