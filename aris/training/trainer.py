@@ -431,7 +431,12 @@ class ArisTrainer:
                 tokens_per_param=b_mult,
             )
 
-            # 5. Initialize Model & Optimizer (exclude 1D norms/biases from weight decay)
+            # 5. Deterministic Fresh-Start Seed & Model/Optimizer Initialization (resumed runs overwrite state & RNG)
+            random.seed(42)
+            np.random.seed(42)
+            torch.manual_seed(42)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(42)
             model = ArisLM(cfg).to(device)
             param_groups = _build_optimizer_param_groups(model, weight_decay=0.1)
             optimizer = AdamW(param_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8)
