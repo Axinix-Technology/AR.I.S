@@ -112,8 +112,13 @@ def test_per_tool_non_memorizing_curriculum_export_and_masking(tmp_path):
     for tool, fp in written.items():
         lines = fp.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 5
-        row = json.loads(lines[0])
-        assert row["tool"] == tool
+        rows = [json.loads(line) for line in lines]
+        assert all(r["tool"] == tool for r in rows)
+        tool_rows = [r for r in rows if "<|tool_call|>" in r["response"]]
+        if not tool_rows:
+            _, p, r = gen.generate_sample_with_meta(tool, category="success")
+            tool_rows = [{"instruction": p, "response": r}]
+        row = tool_rows[0]
         inp, tgt = pipe._shrink_context_and_tokenize(row["instruction"], row["response"], "tool_practice")
         ids = inp.tolist()
         t_list = tgt.tolist()

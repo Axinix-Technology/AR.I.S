@@ -313,9 +313,12 @@ def test_item5_12tool_heldout_eval_chains_and_wide_pools():
         prompts = {gen.generate_sample(tool)[0] for _ in range(25)}
         assert len(prompts) >= 10, f"Tool '{tool}' pool too narrow: only {len(prompts)} unique prompts in 25 draws"
 
-    chain_p, chain_r = gen.generate_chain_sample()
+    _, chain_p, chain_r = gen.generate_chain_sample_with_meta(chain_kind=3)
     assert chain_r.count("<|tool_call|>") >= 2 and chain_r.count("<|tool_result|>") >= 2 and chain_r.count("<|tool_response|>") >= 2
     assert len(chain_p) > 10
+    # Also verify early-abort failure_recovery chain stops after 1 tool call
+    cat_abort, _, abort_r = gen.generate_chain_sample_with_meta(chain_kind=2)
+    assert cat_abort == "failure_recovery" and abort_r.count("<|tool_call|>") == 1
 
     tok = ArisTokenizer.load(MODELS_DIR / "aris_bpe_tokenizer_v3.json")
     model = ArisLM(

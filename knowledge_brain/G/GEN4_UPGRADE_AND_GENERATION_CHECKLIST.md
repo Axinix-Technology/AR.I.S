@@ -37,12 +37,13 @@ Python never routes user intents to tools. The Brain (`ArisLM`) reads the user's
 | `file_write: <path> \| <content>` | Class 3 (`file_write`, Tier 0 confirmation) | Atomic workspace-scoped file creation/update |
 | `cmd: <command>` | Class 3 (`cmd_exec`, Tier 0 confirmation) | Workspace-scoped Command Prompt (`cmd.exe /c`) execution |
 | `powershell: <command>` | Class 3 (`powershell_exec`, Tier 0 confirmation) | Workspace-scoped PowerShell execution |
-| `browser_search: <query>` | Class 1 (`web_search`) | Web search lookup (graceful offline error handling) |
+| `browser_search: <query>` | Class 3 (`web_search`, Tier 0 confirmation) | Web search lookup (graceful offline error handling) |
 | `image_analyze: <path>` | Class 1 (`file_read`) | Workspace-scoped PNG/JPEG/BMP header & dimension inspection (pure stdlib) |
 | `image_generate: <path> \| <prompt>` | Class 3 (`file_write`, Tier 0 confirmation) | Procedural 128×128 RGB PNG generation (pure stdlib + numpy; Gen 7 upgrades to neural vision) |
 | `audio_analyze: <path>` | Class 1 (`file_read`) | Workspace-scoped WAV duration, sample rate, RMS & peak inspection (`wave` + `numpy`) |
 | `voice_generate: <path> \| <text>` | Class 3 (`file_write`, Tier 0 confirmation) | Procedural WAV tone synthesis (`wave` + `numpy`; Gen 8 upgrades to neural voice) |
 
-### Separate Per-Tool Non-Memorizing Training Data
-- `aris/data/tool_curriculum.py` (`ToolCurriculumGenerator`, 12 tools) and `scratch/generate_tool_training_data.py` generate separate per-tool `.jsonl` datasets (`data/tools/<tool>.jsonl`) with procedural arguments, varied natural-language intents, and simulated observations (including error cases).
+### Separate Per-Tool Non-Memorizing Training Data & Quality Gate
+- `aris/data/tool_curriculum.py` (`TOOL_CONTRACTS`, `ToolCurriculumGenerator`, 12 tools + 8 dependency/recovery chain patterns) and `scratch/generate_tool_training_data.py` generate separate per-tool `.jsonl` datasets (`data/tools/<tool>.jsonl` + `chains.jsonl`) across 7 scenario categories (`success`, `diverse_phrasing`, `failure_recovery`, `ambiguous_clarify`, `safety_boundary`, `complex_params`, `adversarial_conflict`).
+- `aris/data/tool_validator.py` (`validate_trace`, `validate_jsonl_file`, `validate_dataset_dir`) enforces sequential non-nested tag structure, formal contract compliance, clarification integrity (no tool call on `ambiguous_clarify`), anti-boilerplate checks, and >=95% uniqueness before scaling.
 - `ArisDataPipelineV2._shrink_context_and_tokenize(..., "tool_practice")` allowlists the 5 thought/tool special tokens while `_mask_tool_result_spans()` masks `<|tool_result|>...<|tool_response|>` with `-100` so the Brain learns **intent -> tool selection** and **observation -> grounded answer** without memorizing tool outputs.

@@ -884,16 +884,22 @@ class ArisDataPipelineV2(IterableDataset):
         )
         return sorted(extracted)
 
-    def _iter_tool_practice(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+    def _iter_tool_practice(self, include_chains: bool = False) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         """
-        Yields non-memorizing closed-loop Gen 4 tool-observation traces across all 12 tools
-        with O(1) cursor resumption and `epoch_caps` support. Reads per-tool `.jsonl` files
-        under `data_dir/tools/` if present, otherwise streams procedurally via `self.tool_gen`.
+        Yields non-memorizing closed-loop Gen 4 single-tool-observation traces across all 12 tools
+        with round-robin interleaving, O(1) cursor resumption, and `epoch_caps` support.
+        Reads per-tool `.jsonl` files under `data_dir/tools/` if present (excluding `chains.jsonl`
+        unless `include_chains=True`), otherwise streams procedurally via `self.tool_gen`.
         """
         tools_dir = self.data_dir / "tools"
+        if not tools_dir.is_dir():
+            tools_dir = self.data_dir / "data" / "tools"
         cap = self.epoch_caps.get("tool_practice")
         if tools_dir.is_dir():
-            files = sorted(tools_dir.glob("*.jsonl"))
+            files = sorted(
+                fp for fp in tools_dir.glob("*.jsonl")
+                if include_chains or fp.name != "chains.jsonl"
+            )
             if not files:
                 return
             cur = self._get_cursor("tool_practice", {"file_idx": 0, "line_idx": 0, "epoch": 1, "draws": 0})
@@ -901,14 +907,24 @@ class ArisDataPipelineV2(IterableDataset):
                 self.corpus_epochs["tool_practice"] = cur["epoch"]
                 started_at_zero = (cur["file_idx"] == 0 and cur["line_idx"] == 0)
                 epoch_start_draws = cur.get("draws", 0)
-                while cur["file_idx"] < len(files):
-                    fp = files[cur["file_idx"]]
-                    with open(fp, "r", encoding="utf-8") as f:
-                        for idx, line in enumerate(f):
-                            if idx < cur["line_idx"]:
+                handles = [open(fp, "r", encoding="utf-8") for fp in files]
+                try:
+                    # Fast-forward all file handles to the resumed round-robin position
+                    for i, fh in enumerate(handles):
+                        skip_n = cur["line_idx"] + (1 if i < cur["file_idx"] else 0)
+                        for _ in range(skip_n):
+                            fh.readline()
+                    active = [True] * len(handles)
+                    while any(active):
+                        for i in range(cur["file_idx"], len(handles)):
+                            cur["file_idx"] = i
+                            if not active[i]:
                                 continue
-                            cur["line_idx"] = idx + 1
-                            line_s = line.strip()
+                            raw_line = handles[i].readline()
+                            if not raw_line:
+                                active[i] = False
+                                continue
+                            line_s = raw_line.strip()
                             if not line_s:
                                 continue
                             row = json.loads(line_s)
@@ -919,10 +935,15 @@ class ArisDataPipelineV2(IterableDataset):
                             sample = self._shrink_context_and_tokenize(p, r, "tool_practice")
                             if sample:
                                 cur["draws"] += 1
+                                cur["file_idx"] = i + 1
                                 yield sample
-                    cur["line_idx"] = 0
-                    cur["file_idx"] += 1
+                        cur["file_idx"] = 0
+                        cur["line_idx"] += 1
+                finally:
+                    for fh in handles:
+                        fh.close()
                 cur["file_idx"] = 0
+                cur["line_idx"] = 0
                 cur["epoch"] += 1
                 if started_at_zero and cur["draws"] == epoch_start_draws:
                     break
@@ -930,13 +951,13 @@ class ArisDataPipelineV2(IterableDataset):
 
         epoch_size = 1_000_000
         cur = self._get_cursor("tool_practice", {"item_idx": 0, "epoch": 1, "draws": 0})
-        stride = len(ALL_GEN4_TOOLS) + 1
+        stride = len(ALL_GEN4_TOOLS) + (1 if include_chains else 0)
         while cap is None or cur["epoch"] <= cap:
             self.corpus_epochs["tool_practice"] = cur["epoch"]
             while cur["item_idx"] < epoch_size:
                 slot = cur["item_idx"] % stride
                 cur["item_idx"] += 1
-                if slot == len(ALL_GEN4_TOOLS):
+                if include_chains and slot == len(ALL_GEN4_TOOLS):
                     p, r = self.tool_gen.generate_chain_sample()
                 else:
                     p, r = self.tool_gen.generate_sample(ALL_GEN4_TOOLS[slot])

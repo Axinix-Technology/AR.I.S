@@ -793,7 +793,7 @@ class ArisEvalHarnessV2:
             hits = 0
             for idx in range(samples_per_tool):
                 p = unseen_prompts[tool](idx + rng.randint(1, 50))
-                gen, _ = self.generate_greedy(p, max_new_tokens=32)
+                gen, _ = self.generate_greedy(p, max_new_tokens=128)
                 m = re.search(r"<\|tool_call\|>\s*([a-z_]+)\s*:\s*([^<\n]+)", gen)
                 if m and m.group(1).strip().lower() == tool and m.group(2).strip():
                     hits += 1
