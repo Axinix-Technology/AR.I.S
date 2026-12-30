@@ -1337,7 +1337,14 @@ class ArisDataPipelineV2(IterableDataset):
         self.corpus_sup_tokens = dict(state.get("corpus_sup_tokens", {}))
         self.corpus_epochs = dict(state.get("corpus_epochs", {}))
         self.corpus_cursors = {k: dict(v) for k, v in state.get("corpus_cursors", {}).items()}
-        self._pack_carry = state.get("pack_carry")
+        raw_carry = state.get("pack_carry")
+        if raw_carry is not None:
+            self._pack_carry = tuple(
+                t.detach().cpu() if isinstance(t, torch.Tensor) else t
+                for t in raw_carry
+            )
+        else:
+            self._pack_carry = None
         self._rr_corpus_idx = int(state.get("rr_corpus_idx", 0))
         self._rr_sub_idx = int(state.get("rr_sub_idx", 0))
         self._syn_slot_emitted = bool(state.get("syn_slot_emitted", False))
