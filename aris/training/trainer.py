@@ -16,12 +16,14 @@ import sys
 import math
 import time
 import queue
+import random
 import shutil
 import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass, asdict
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
@@ -387,12 +389,13 @@ class ArisTrainer:
                 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
                 print(f"GPU Hardware:        {gpu_name} ({vram_gb:.2f} GB VRAM)")
 
-            # 2. Load Frozen Tokenizer (V3 required for Gen 3/Medium; V2 for Small/Pico)
-            if rung.lower() in ("medium", "gen3"):
+            # 2. Load Frozen Tokenizer driven by the rung's target vocab_size (V3 for >=16k; V2/V1 for 8k)
+            base_cfg = ArisConfig.from_rung(rung=rung)
+            if base_cfg.vocab_size >= 16384:
                 tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
                 if not tok_path.exists():
                     raise FileNotFoundError(
-                        f"Gen 3 / Medium requires V3 tokenizer at {tok_path} (refusing silent fallback to V2)."
+                        f"Rung '{rung}' requires V3 tokenizer ({base_cfg.vocab_size:,} vocab) at {tok_path} (refusing silent fallback to V2)."
                     )
             elif (MODELS_DIR / "aris_bpe_tokenizer_v2.json").exists():
                 tok_path = MODELS_DIR / "aris_bpe_tokenizer_v2.json"
@@ -403,9 +406,8 @@ class ArisTrainer:
             tokenizer = ArisTokenizer.load(tok_path)
             print(f"Tokenizer:           {tok_path.name} (Vocab: {tokenizer.vocab_size:,})")
 
-            # 3. Model Architecture Configuration from Rung
-            target_seq_len = 1024 if rung.lower() in ("medium", "gen3") else 384
-            cfg = ArisConfig.from_rung(rung=rung, vocab_size=tokenizer.vocab_size, max_seq_len=target_seq_len)
+            # 3. Model Architecture Configuration from Rung (single source of truth for max_seq_len)
+            cfg = ArisConfig.from_rung(rung=rung, vocab_size=tokenizer.vocab_size, max_seq_len=base_cfg.max_seq_len)
             param_count = cfg.expected_param_count()
             print(f"Model Rung:          {rung.upper()} ({param_count:,} parameters)")
 
@@ -566,14 +568,21 @@ class ArisTrainer:
                     budget_cfg.resumed_tokens = tokens_trained
                     if "pipeline_state" in ckpt:
                         pipeline.set_state(ckpt["pipeline_state"])
-                    if "rng_state" in ckpt:
-                        try:
-                            g_rng = ckpt["rng_state"]
-                            if isinstance(g_rng, torch.Tensor):
-                                g_rng = g_rng.to(device="cpu", dtype=torch.uint8)
-                            torch.set_rng_state(g_rng)
-                        except Exception:
-                            pass
+                    if "rng_state" in ckpt and ckpt["rng_state"] is not None:
+                        g_rng = ckpt["rng_state"]
+                        if isinstance(g_rng, torch.Tensor):
+                            g_rng = g_rng.to(device="cpu", dtype=torch.uint8)
+                        torch.set_rng_state(g_rng)
+                    if torch.cuda.is_available() and ckpt.get("cuda_rng_state") is not None:
+                        c_rng = [
+                            t.to(device="cpu", dtype=torch.uint8) if isinstance(t, torch.Tensor) else t
+                            for t in ckpt["cuda_rng_state"]
+                        ]
+                        torch.cuda.set_rng_state_all(c_rng)
+                    if ckpt.get("python_rng_state") is not None:
+                        random.setstate(ckpt["python_rng_state"])
+                    if ckpt.get("numpy_rng_state") is not None:
+                        np.random.set_state(ckpt["numpy_rng_state"])
                     print(
                         f"  Resumed at Step {start_step:,} "
                         f"({tokens_trained:,} budget tokens / {non_pad_tokens_trained:,} non-pad tokens)"
@@ -614,6 +623,7 @@ class ArisTrainer:
             #    keeps overflowing fails loudly instead of silently skipping forever.
             scaler_initialized = False
             consecutive_nonfinite = 0
+            pending_save = False
 
             t_start = time.time()
             step_window_tokens = 0
@@ -696,6 +706,9 @@ class ArisTrainer:
                                 "optimizer_state_dict": optimizer.state_dict(),
                                 "pipeline_state": step_pipeline_state if step_pipeline_state is not None else pipeline.get_state(),
                                 "rng_state": torch.get_rng_state(),
+                                "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                                "python_rng_state": random.getstate(),
+                                "numpy_rng_state": np.random.get_state(),
                             }
                             if scaler.is_enabled():
                                 checkpoint_payload["scaler_state_dict"] = scaler.state_dict()
@@ -736,6 +749,8 @@ class ArisTrainer:
                     if non_finite_micro or not math.isfinite(accum_loss):
                         optimizer.zero_grad(set_to_none=True)
                         consecutive_nonfinite += 1
+                        if (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                            pending_save = True
                         # A bare scaler.update() here is invalid: no unscale_()/step() ran this iteration,
                         # so GradScaler has no recorded inf checks and raises AssertionError. Instead we
                         # explicitly back the loss scale off by GradScaler's own backoff factor.
@@ -786,6 +801,8 @@ class ArisTrainer:
 
                     if step_skipped:
                         consecutive_nonfinite += 1
+                        if (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                            pending_save = True
                         print(
                             f"  [Gradient Overflow/NaN Guard] Step {step + 1} skipped by optimizer "
                             f"(grad_norm={float(grad_norm)} | consecutive={consecutive_nonfinite}/{max_consecutive_nonfinite_steps})."
@@ -818,7 +835,8 @@ class ArisTrainer:
                         step_window_start = time.time()
 
                     # Checkpointing (atomic write + exact step_pipeline_state + GradScaler + weight-only milestones)
-                    if (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                    if pending_save or (step + 1) % save_every == 0 or (step + 1) == total_steps:
+                        pending_save = False
                         checkpoint_payload = {
                             "step": step + 1,
                             "total_steps": total_steps,
@@ -836,6 +854,9 @@ class ArisTrainer:
                             "optimizer_state_dict": optimizer.state_dict(),
                             "pipeline_state": step_pipeline_state if step_pipeline_state is not None else pipeline.get_state(),
                             "rng_state": torch.get_rng_state(),
+                            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                            "python_rng_state": random.getstate(),
+                            "numpy_rng_state": np.random.get_state(),
                         }
                         if scaler.is_enabled():
                             checkpoint_payload["scaler_state_dict"] = scaler.state_dict()

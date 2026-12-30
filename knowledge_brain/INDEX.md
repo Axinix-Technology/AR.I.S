@@ -28,6 +28,7 @@ All architectural concepts, modules, foundational corpora, and training pipeline
 - [Foundational Data Purification & Uncapped Continuous Streaming Protocol](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/F/FOUNDATIONAL_DATA_PURIFICATION_AND_UNCAPPED_STREAMING.md) — Elimination of canned boilerplate strings across GSM8K, MBPP, and UD, and implementation of uncapped streaming across all foundational curricula for 15× Chinchilla scaling.
 
 ### [G]
+- [Gen 4 Upgrade & Reusable Generation Upgrade Checklist](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/G/GEN4_UPGRADE_AND_GENERATION_CHECKLIST.md) — Gen 4 (`148.67M` params, `2,048` ctx, `16,384` V3 vocab) specification and the end-to-end file checklist for future generation upgrades.
 - [Generational Evolutionary Roadmap (Gen 1 to Gen 12)](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/G/GENERATIONAL_EVOLUTION_ROADMAP.md) — 12-stage evolutionary staircase from Gen 1 stability and Gen 3 tool selection to Gen 7 multimodal perception and Gen 12 permission-based self-evolution (J.A.R.V.I.S).
 - [Graph RAG Memory](file:///d:/Axinix%20Projects/AR.I.S/knowledge_brain/G/GRAPH_RAG.md) — Hybrid neuro-symbolic knowledge graph pairing dense vector similarity with indexed multi-hop relational path traversal and Reciprocal Rank Fusion (RRF).
 

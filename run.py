@@ -114,6 +114,7 @@ def handle_train_lm(args):
         backup_dir=backup_dir,
         milestone_steps=milestone_steps,
         data_dir=Path(args.data_dir) if getattr(args, "data_dir", None) else None,
+        strict_manifest=getattr(args, "strict_manifest", True),
         decontaminate_13gram=getattr(args, "decontaminate", True),
         allow_batch_change=getattr(args, "allow_batch_change", False),
         pretrain=getattr(args, "pretrain", False),
@@ -282,8 +283,10 @@ def main():
     p_tok.add_argument("--output", type=str, default=None)
 
     # Train Language Model (Proven Manifest-Driven Engine)
+    from aris.configs.model_config import ArisConfig
+
     p_lm = subparsers.add_parser("train-lm", help="Train ArisLM with proven manifest-driven pipeline and AMP bfloat16")
-    p_lm.add_argument("--rung", type=str, default="small", choices=["small", "medium", "gen3", "pico"], help="Model rung ('small', 'medium'/'gen3', 'pico')")
+    p_lm.add_argument("--rung", type=str, default="small", choices=list(ArisConfig.SUPPORTED_RUNGS), help="Model rung ('pico', 'small', 'medium'/'gen3', 'large'/'gen4')")
     p_lm.add_argument("--budget-mult", type=float, default=10.0, help="Chinchilla parameter multiple budget (e.g. 10.0 for 10x, 20.0 for 20x)")
     p_lm.add_argument("--pilot", action="store_true", help="Run 1.0x parameter budget pilot run")
     p_lm.add_argument("--steps", type=int, default=None, help="Explicit total steps override")
@@ -302,6 +305,7 @@ def main():
     p_lm.add_argument("--backup-dir", type=str, default=None, help="Directory to mirror checkpoints upon every save (Google Drive or Kaggle)")
     p_lm.add_argument("--milestone-steps", type=str, default="7500,10000,15000,20000", help="Comma-separated milestone step counts at which to archive checkpoints")
     p_lm.add_argument("--data-dir", type=str, default=None, help="Override data root directory (e.g. /kaggle/temp/aris_data or /kaggle/input/...)")
+    p_lm.add_argument("--no-strict-manifest", dest="strict_manifest", action="store_false", help="Allow training when optional manifest shards are absent (strict by default)")
     p_lm.add_argument("--no-decontaminate", dest="decontaminate", action="store_false", help="Disable 13-gram held-out decontamination (enabled by default)")
     p_lm.add_argument("--allow-batch-change", action="store_true", help="Allow resuming with a different batch_size*accum_steps and rescale remaining steps")
     p_lm.add_argument("--pretrain", action="store_true", help="Phase 1 unmasked causal pretraining across all tokens before SFT")

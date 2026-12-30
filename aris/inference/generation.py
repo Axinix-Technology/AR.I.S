@@ -7,6 +7,7 @@ Features:
 """
 
 from __future__ import annotations
+import math
 from typing import Optional, List
 import torch
 import torch.nn.functional as F
@@ -54,6 +55,15 @@ class ArisInferenceEngine:
                 raise ValueError(f"eos_id ({eos_id}) must be < model vocab_size ({vocab_size}).")
             if pad_id >= vocab_size:
                 raise ValueError(f"pad_id ({pad_id}) must be < model vocab_size ({vocab_size}).")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(float(temperature)) or float(temperature) < 0.0:
+            raise ValueError(f"temperature must be finite and >= 0.0, got {temperature!r}")
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not math.isfinite(float(top_p)) or not (0.0 <= float(top_p) <= 1.0):
+            raise ValueError(f"top_p must be finite and in [0.0, 1.0], got {top_p!r}")
+        if isinstance(repetition_penalty, bool) or not isinstance(repetition_penalty, (int, float)) or not math.isfinite(float(repetition_penalty)) or float(repetition_penalty) < 1.0:
+            raise ValueError(f"repetition_penalty must be finite and >= 1.0, got {repetition_penalty!r}")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+            raise ValueError(f"top_k must be an integer >= 0, got {top_k!r}")
+
         if input_ids.dim() != 2 or input_ids.size(0) < 1 or input_ids.size(1) < 1:
             raise ValueError(
                 f"ArisInferenceEngine.generate expects non-empty 2D (Batch, PromptLen) input_ids, got shape {tuple(input_ids.shape)}"

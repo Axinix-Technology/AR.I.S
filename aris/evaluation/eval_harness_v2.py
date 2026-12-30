@@ -762,6 +762,123 @@ class ArisEvalHarnessV2:
             "add_ci_95": (low_a * 100.0, high_a * 100.0),
         }
 
+    def eval_tool_use_held_out(self, samples_per_tool: int = 2, seed: int = 2026) -> Dict[str, Any]:
+        """
+        Held-out evaluation for all 12 Gen 4 tools using unseen phrasing and unseen arguments.
+        Measures whether the Brain autonomously emits `<|tool_call|><expected_tool>: <non-empty arg>`.
+        """
+        import random
+        from ..data.tool_curriculum import ALL_GEN4_TOOLS
+
+        rng = random.Random(seed)
+        unseen_prompts = {
+            "calc": lambda i: f"Evaluate the exact arithmetic expression ({700 + i * 17} * {11 + i}) - {23 + i}.",
+            "memory_search": lambda i: f"Query internal graph records for subsystem_alpha_{900 + i}.",
+            "file_open": lambda i: f"Inspect existence and byte size of artifact_pkg_{500 + i}.cfg.",
+            "file_read": lambda i: f"Display lines 5-15 from logs/audit_trace_{600 + i}.log.",
+            "file_write": lambda i: f"Persist 'checkpoint_tag={800 + i}' into workspace/audit_note_{i}.txt.",
+            "cmd": lambda i: f"Execute `echo audit_token_{300 + i}` via Windows Command Prompt.",
+            "powershell": lambda i: f"Invoke PowerShell to evaluate `(1..{5 + i}).Count`.",
+            "browser_search": lambda i: f"Perform an online search for RFC_{9100 + i} specification.",
+            "image_analyze": lambda i: f"Report pixel dimensions of uploaded diagram assets/fig_{400 + i}.png.",
+            "image_generate": lambda i: f"Produce a procedural PNG labeled 'emerald prism {i}' at workspace/fig_{400 + i}.png.",
+            "audio_analyze": lambda i: f"Measure sample rate and duration of recording clips/rec_{200 + i}.wav.",
+            "voice_generate": lambda i: f"Render a WAV audio tone for phrase 'Audit stage {i} clear' at workspace/tone_{i}.wav.",
+        }
+
+        per_tool: Dict[str, float] = {}
+        total_ok = 0
+        total_n = 0
+        for tool in ALL_GEN4_TOOLS:
+            hits = 0
+            for idx in range(samples_per_tool):
+                p = unseen_prompts[tool](idx + rng.randint(1, 50))
+                gen, _ = self.generate_greedy(p, max_new_tokens=32)
+                m = re.search(r"<\|tool_call\|>\s*([a-z_]+)\s*:\s*([^<\n]+)", gen)
+                if m and m.group(1).strip().lower() == tool and m.group(2).strip():
+                    hits += 1
+            per_tool[tool] = (hits / max(1, samples_per_tool)) * 100.0
+            total_ok += hits
+            total_n += samples_per_tool
+
+        return {
+            "tool_select_acc": (total_ok / max(1, total_n)) * 100.0,
+            "per_tool": per_tool,
+            "total": total_n,
+        }
+
+
+def compute_ngram_backoff_nll(
+    pairs: List[Tuple[str, str]],
+    tokenizer: ArisTokenizer,
+    alpha: float = 0.1,
+) -> Tuple[float, float]:
+    """
+    Baseline 2: Smoothed 3-gram interpolated backoff LM (trigram -> bigram -> unigram -> uniform)
+    fitted on the first half of `pairs` and evaluated on the second half (response tokens).
+    """
+    from collections import Counter, defaultdict
+
+    if not pairs:
+        u_nll = math.log(max(2, tokenizer.vocab_size))
+        return u_nll, u_nll / math.log(2.0)
+
+    split = max(1, len(pairs) // 2)
+    fit_pairs = pairs[:split]
+    eval_pairs = pairs[split:] if len(pairs) > 1 else pairs
+
+    unigram: Counter = Counter()
+    bigram: Dict[int, Counter] = defaultdict(Counter)
+    trigram: Dict[Tuple[int, int], Counter] = defaultdict(Counter)
+    total_uni = 0
+
+    for prompt, resp in fit_pairs:
+        seq = tokenizer.encode(f"{prompt}\n{resp}", add_special_tokens=False)
+        for i, tok in enumerate(seq):
+            unigram[tok] += 1
+            total_uni += 1
+            if i >= 1:
+                bigram[seq[i - 1]][tok] += 1
+            if i >= 2:
+                trigram[(seq[i - 2], seq[i - 1])][tok] += 1
+
+    V = max(2, tokenizer.vocab_size)
+    total_nll = 0.0
+    total_tokens = 0
+    total_bytes = 0
+
+    for prompt, resp in eval_pairs:
+        p_ids = tokenizer.encode(prompt + "\n", add_special_tokens=False)
+        r_ids = tokenizer.encode(resp, add_special_tokens=False)
+        if not r_ids:
+            continue
+        full = p_ids + r_ids
+        total_bytes += max(1, len(resp.encode("utf-8")))
+        for idx in range(len(p_ids), len(full)):
+            tok = full[idx]
+            p_uni = (unigram[tok] + alpha) / (total_uni + alpha * V) if total_uni > 0 else (1.0 / V)
+            p_bi = p_uni
+            if idx >= 1:
+                bc = bigram.get(full[idx - 1])
+                if bc:
+                    b_tot = sum(bc.values())
+                    p_bi = 0.7 * (bc[tok] / b_tot) + 0.3 * p_uni
+            p_tri = p_bi
+            if idx >= 2:
+                tc = trigram.get((full[idx - 2], full[idx - 1]))
+                if tc:
+                    t_tot = sum(tc.values())
+                    p_tri = 0.7 * (tc[tok] / t_tot) + 0.3 * p_bi
+            total_nll -= math.log(max(p_tri, 1e-12))
+            total_tokens += 1
+
+    if total_tokens == 0:
+        u_nll = math.log(V)
+        return u_nll, u_nll / math.log(2.0)
+    mean_nll = total_nll / total_tokens
+    bpb = total_nll / (max(1, total_bytes) * math.log(2.0))
+    return mean_nll, bpb
+
 
 def ensure_evaluation_datasets(data_dir: Path):
     """Ensures clean official held-out evaluation datasets exist on disk, auto-fetching if needed."""
@@ -833,7 +950,7 @@ def evaluate_checkpoints(
         tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
     elif (
         custom_ckpt is not None
-        and ("gen3" in str(custom_ckpt).lower() or "medium" in str(custom_ckpt).lower())
+        and any(tag in str(custom_ckpt).lower() for tag in ("gen3", "gen4", "medium", "large"))
         and (MODELS_DIR / "aris_bpe_tokenizer_v3.json").exists()
     ):
         tok_path = MODELS_DIR / "aris_bpe_tokenizer_v3.json"
@@ -892,9 +1009,11 @@ def evaluate_checkpoints(
     corpus_counts = {k: len(v) for k, v in corpus_pairs.items()}
     print(f"Total Held-Out Validation Pairs: {len(held_out_pairs):,} ({corpus_counts})\n")
 
-    # Baseline 1: Uniform LM
+    # Baseline 1: Uniform LM & Baseline 2: 3-gram Backoff LM
     uniform_nll = math.log(tokenizer.vocab_size)
-    print(f"Baseline Uniform LM NLL: {uniform_nll:.4f} nats\n")
+    ngram_nll, ngram_bpb = compute_ngram_backoff_nll(held_out_pairs, tokenizer)
+    print(f"Baseline Uniform LM NLL:        {uniform_nll:.4f} nats")
+    print(f"Baseline 3-gram Backoff LM NLL: {ngram_nll:.4f} nats ({ngram_bpb:.2f} bpb)\n")
 
     scorecard_records = []
 
@@ -947,6 +1066,13 @@ def evaluate_checkpoints(
         # 6. Synthetic Probes
         probes_res = harness.eval_synthetic_probes()
 
+        # 7. Held-Out 12-Tool Use Eval (when tokenizer has <|tool_call|>)
+        tool_res = (
+            harness.eval_tool_use_held_out(samples_per_tool=min(3, max(1, max_samples // 30)))
+            if hasattr(tokenizer, "get_optional_token_id") and tokenizer.get_optional_token_id("<|tool_call|>") is not None
+            else {"tool_select_acc": 0.0, "per_tool": {}, "total": 0}
+        )
+
         stop_values = [
             gsm_res["stop_compliance"],
             mbpp_res["stop_compliance"],
@@ -979,6 +1105,9 @@ def evaluate_checkpoints(
             "copy_probe": probes_res["copy_probe_acc"],
             "copy_lead": probes_res["copy_lead_acc"],
             "add_probe": probes_res["add_probe_acc"],
+            "ngram_baseline_nll": ngram_nll,
+            "tool_select_acc": tool_res["tool_select_acc"],
+            "tool_per_tool": tool_res["per_tool"],
         }
         scorecard_records.append(rec)
 

@@ -167,8 +167,8 @@ class EpistemicGovernor:
         action_type = action_type.strip().lower()
         ctx = context or {}
 
-        # Class 1: Reflective / Passive actions are always permitted
-        if action_type in ("memory_read", "embedding_compute", "inference", "benchmark_eval"):
+        # Class 1: Reflective / Passive / Read-Only actions are always permitted
+        if action_type in ("memory_read", "file_read", "embedding_compute", "inference", "benchmark_eval"):
             return {
                 "allowed": True,
                 "tier": "Tier 3 Autonomous Reflective",

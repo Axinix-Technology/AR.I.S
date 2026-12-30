@@ -27,6 +27,7 @@ from torch.utils.data import IterableDataset
 
 from .manifest import get_manifest_entries, ManifestEntry
 from .synthetic_stream import SyntheticStreamGenerator
+from .tool_curriculum import ALL_GEN4_TOOLS, ToolCurriculumGenerator
 from ..tokenizer.bpe_tokenizer import ArisTokenizer
 from ..linguistic.ud_parser import ArisUDParser
 
@@ -283,6 +284,8 @@ class ArisDataPipelineV2(IterableDataset):
         # Synthetic Stream (3% token share with packed sequences)
         self.synthetic_rate = 0.03
         self.synthetic_gen = SyntheticStreamGenerator(seed=self.seed + 1337)
+        self.tool_gen = ToolCurriculumGenerator(seed=self.seed + 4004)
+        self._saved_tool_rng_state = None
         self.synthetic_tokens_yielded = 0
         self.total_tokens_yielded = 0
 
@@ -435,8 +438,8 @@ class ArisDataPipelineV2(IterableDataset):
         asst_prefix_text = self.tokenizer.generation_prefix("assistant")
         asst_header_toks = self.tokenizer.encode(asst_prefix_text, add_special_tokens=False, allow_special=True)
         # Never allow raw dataset responses to inject arbitrary special tokens (e.g. <|im_end|>, <|eos|>, <|reserved_*|>).
-        # Only structured GSM8K tool-trace formatting is permitted to emit the allowlisted thought/tool tokens.
-        if corpus_type == "gsm8k":
+        # Only structured GSM8K and Gen 4 tool-practice curricula are permitted to emit the allowlisted thought/tool tokens.
+        if corpus_type == "gsm8k" or corpus_type == "tool_practice" or corpus_type.startswith("tool_"):
             allowed_gsm8k_toks = (
                 "<|thought|>",
                 "<|thought_end|>",
@@ -881,6 +884,69 @@ class ArisDataPipelineV2(IterableDataset):
         )
         return sorted(extracted)
 
+    def _iter_tool_practice(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Yields non-memorizing closed-loop Gen 4 tool-observation traces across all 12 tools
+        with O(1) cursor resumption and `epoch_caps` support. Reads per-tool `.jsonl` files
+        under `data_dir/tools/` if present, otherwise streams procedurally via `self.tool_gen`.
+        """
+        tools_dir = self.data_dir / "tools"
+        cap = self.epoch_caps.get("tool_practice")
+        if tools_dir.is_dir():
+            files = sorted(tools_dir.glob("*.jsonl"))
+            if not files:
+                return
+            cur = self._get_cursor("tool_practice", {"file_idx": 0, "line_idx": 0, "epoch": 1, "draws": 0})
+            while cap is None or cur["epoch"] <= cap:
+                self.corpus_epochs["tool_practice"] = cur["epoch"]
+                started_at_zero = (cur["file_idx"] == 0 and cur["line_idx"] == 0)
+                epoch_start_draws = cur.get("draws", 0)
+                while cur["file_idx"] < len(files):
+                    fp = files[cur["file_idx"]]
+                    with open(fp, "r", encoding="utf-8") as f:
+                        for idx, line in enumerate(f):
+                            if idx < cur["line_idx"]:
+                                continue
+                            cur["line_idx"] = idx + 1
+                            line_s = line.strip()
+                            if not line_s:
+                                continue
+                            row = json.loads(line_s)
+                            p = (row.get("instruction") or "").strip()
+                            r = (row.get("response") or "").strip()
+                            if not p or not r:
+                                continue
+                            sample = self._shrink_context_and_tokenize(p, r, "tool_practice")
+                            if sample:
+                                cur["draws"] += 1
+                                yield sample
+                    cur["line_idx"] = 0
+                    cur["file_idx"] += 1
+                cur["file_idx"] = 0
+                cur["epoch"] += 1
+                if started_at_zero and cur["draws"] == epoch_start_draws:
+                    break
+            return
+
+        epoch_size = 1_000_000
+        cur = self._get_cursor("tool_practice", {"item_idx": 0, "epoch": 1, "draws": 0})
+        stride = len(ALL_GEN4_TOOLS) + 1
+        while cap is None or cur["epoch"] <= cap:
+            self.corpus_epochs["tool_practice"] = cur["epoch"]
+            while cur["item_idx"] < epoch_size:
+                slot = cur["item_idx"] % stride
+                cur["item_idx"] += 1
+                if slot == len(ALL_GEN4_TOOLS):
+                    p, r = self.tool_gen.generate_chain_sample()
+                else:
+                    p, r = self.tool_gen.generate_sample(ALL_GEN4_TOOLS[slot])
+                sample = self._shrink_context_and_tokenize(p, r, "tool_practice")
+                if sample:
+                    cur["draws"] += 1
+                    yield sample
+            cur["item_idx"] = 0
+            cur["epoch"] += 1
+
     def _iter_ud(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         """UD Syntax: STRICTLY streams cached *-train.conllu files with O(1) file/item cursoring."""
         files = self.corpus_files.get("ud", [])
@@ -938,6 +1004,11 @@ class ArisDataPipelineV2(IterableDataset):
                 self.synthetic_gen.rng.setstate(self._saved_synthetic_rng_state)
             except Exception:
                 pass
+        if hasattr(self, "_saved_tool_rng_state") and self._saved_tool_rng_state is not None:
+            try:
+                self.tool_gen._rng.setstate(self._saved_tool_rng_state)
+            except Exception:
+                pass
         if hasattr(self, "_saved_torch_state") and self._saved_torch_state is not None:
             try:
                 t_state = self._saved_torch_state
@@ -979,6 +1050,7 @@ class ArisDataPipelineV2(IterableDataset):
             self._torch_rng = torch.Generator(device="cpu")
             self._torch_rng.manual_seed(self.seed)
             self.synthetic_gen = SyntheticStreamGenerator(seed=self.seed + 1337)
+            self.tool_gen = ToolCurriculumGenerator(seed=self.seed + 4004)
             self.synthetic_tokens_yielded = 0
             self.total_tokens_yielded = 0
             self.total_packed_sequences_yielded = 0
@@ -997,6 +1069,12 @@ class ArisDataPipelineV2(IterableDataset):
             ("mbpp", self._iter_mbpp(), 2),
             ("ud", self._iter_ud(), 1),
         ]
+        has_tool_tokens = (
+            hasattr(self.tokenizer, "get_optional_token_id")
+            and self.tokenizer.get_optional_token_id("<|tool_call|>") is not None
+        )
+        if not self.pretrain_mode and has_tool_tokens:
+            iter_schedule.append(("tool_practice", self._iter_tool_practice(), 2))
         n_corpora = len(iter_schedule)
         exhausted = self._exhausted_corpora
         bypass_pacing = False
@@ -1213,6 +1291,7 @@ class ArisDataPipelineV2(IterableDataset):
             "exhausted_corpora": sorted(self._exhausted_corpora),
             "random_state": self._rng.getstate(),
             "synthetic_rng_state": self.synthetic_gen.rng.getstate(),
+            "tool_rng_state": self.tool_gen._rng.getstate(),
             "torch_rng_state": self._torch_rng.get_state(),
         }
 
@@ -1223,6 +1302,7 @@ class ArisDataPipelineV2(IterableDataset):
         self._saved_total_tokens = state.get("total_tokens_yielded", 0)
         self._saved_rng_state = state.get("random_state")
         self._saved_synthetic_rng_state = state.get("synthetic_rng_state")
+        self._saved_tool_rng_state = state.get("tool_rng_state")
         raw_t_state = state.get("torch_rng_state")
         if isinstance(raw_t_state, torch.Tensor):
             raw_t_state = raw_t_state.to(device="cpu", dtype=torch.uint8)

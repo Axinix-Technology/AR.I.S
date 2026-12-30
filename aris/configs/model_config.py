@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, fields, is_dataclass, asdict
 from pathlib import Path
-from typing import Optional, Dict, Any, Mapping
+from typing import Optional, Dict, Any, Mapping, Tuple
 
 
 @dataclass
@@ -74,16 +74,33 @@ class ArisConfig:
         if self.ff_dim <= 0:
             raise ValueError(f"ff_dim must be positive, got {self.ff_dim}")
 
+    SUPPORTED_RUNGS: Tuple[str, ...] = ("small", "medium", "gen3", "large", "gen4", "pico")
+
     @classmethod
     def from_rung(cls, rung: str, vocab_size: Optional[int] = None, max_seq_len: Optional[int] = None) -> ArisConfig:
         """
         Standardized Model Rungs:
-          - 'small':  26.75M params (d=512, L=8, n_q=8, n_kv=2, ff=1408, seq=384, vocab=8,192)
-          - 'medium' / 'gen3': 63.59M params (d=640, L=12, n_q=10, n_kv=2, ff=1792, seq=1,024, vocab=16,384)
-          - 'pico':   5.05M params  (d=256, L=4, n_q=4, n_kv=2, ff=704, seq=384, vocab=8,192)
+          - 'pico':           5.05M params   (d=256, L=4,  n_q=4,  n_kv=2, ff=704,  seq=384,   vocab=8,192)
+          - 'small':          26.75M params  (d=512, L=8,  n_q=8,  n_kv=2, ff=1408, seq=384,   vocab=8,192)
+          - 'medium'/'gen3':  63.59M params  (d=640, L=12, n_q=10, n_kv=2, ff=1792, seq=1,024, vocab=16,384)
+          - 'large'/'gen4':   148.67M params (d=896, L=16, n_q=14, n_kv=2, ff=2432, seq=2,048, vocab=16,384)
         """
         rung_lower = rung.lower()
-        if rung_lower in ("medium", "gen3"):
+        if rung_lower in ("large", "gen4"):
+            v_size = vocab_size if vocab_size is not None else 16384
+            s_len = max_seq_len if max_seq_len is not None else 2048
+            return cls(
+                vocab_size=v_size,
+                max_seq_len=s_len,
+                embed_dim=896,
+                num_layers=16,
+                num_query_heads=14,
+                num_kv_heads=2,
+                ff_dim=2432,
+                rope_theta=50000.0,
+                tie_word_embeddings=True,
+            )
+        elif rung_lower in ("medium", "gen3"):
             v_size = vocab_size if vocab_size is not None else 16384
             s_len = max_seq_len if max_seq_len is not None else 1024
             return cls(
@@ -126,7 +143,7 @@ class ArisConfig:
                 tie_word_embeddings=True,
             )
         else:
-            raise ValueError(f"Unknown rung '{rung}'. Supported: 'small', 'medium' ('gen3'), 'pico'.")
+            raise ValueError(f"Unknown rung '{rung}'. Supported: {', '.join(cls.SUPPORTED_RUNGS)}.")
 
     @classmethod
     def from_dict(cls, cfg_dict: Mapping[str, Any]) -> ArisConfig:

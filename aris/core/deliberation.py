@@ -8,14 +8,25 @@ from __future__ import annotations
 import ast
 import decimal
 from decimal import Decimal
+import hashlib
+import json
 import math
 import operator
+import os
+from pathlib import Path
 import re
+import struct
+import subprocess
+import sys
 import unicodedata
+import wave
+import zlib
 from typing import List, Dict, Any, Tuple, Optional
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from ..config import BASE_DIR
 from ..models.aris_lm import ArisLM
 from ..tokenizer.bpe_tokenizer import ArisTokenizer
 from ..inference.generation import ArisInferenceEngine
@@ -38,11 +49,13 @@ class AutonomousDeliberationEngine:
         retriever: HybridGraphRetriever,
         governor: Optional[EpistemicGovernor] = None,
         device: Optional[torch.device] = None,
+        tool_workspace_root: Optional[Path] = None,
     ):
         if retriever is None:
             raise ValueError("retriever must not be None")
         self.model = model
         self.tokenizer = tokenizer
+        self.tool_workspace_root = Path(tool_workspace_root).resolve() if tool_workspace_root is not None else BASE_DIR.resolve()
         self.retriever = retriever
         if governor is not None:
             if governor.graph_store is None:
@@ -295,12 +308,131 @@ class AutonomousDeliberationEngine:
             normalized = val.normalize()
             return format(normalized, "f") if abs(val) < Decimal("1e18") and abs(val) >= Decimal("1e-6") else str(normalized)
 
-    def _execute_tool_call(self, raw_call: str) -> Tuple[str, str]:
+    def _resolve_workspace_path(self, raw_path: str) -> Path:
+        """Resolves a relative or absolute path strictly inside `self.tool_workspace_root`."""
+        cleaned = raw_path.strip().strip('"').strip("'")
+        if not cleaned:
+            raise ValueError("Empty file path")
+        cand = Path(cleaned)
+        resolved = (self.tool_workspace_root / cand).resolve() if not cand.is_absolute() else cand.resolve()
+        try:
+            resolved.relative_to(self.tool_workspace_root)
+        except ValueError as exc:
+            raise PermissionError(f"Path '{cleaned}' escapes workspace root '{self.tool_workspace_root}'") from exc
+        return resolved
+
+    @staticmethod
+    def _inspect_image_file(target: Path) -> str:
+        data = target.read_bytes()
+        size_bytes = len(data)
+        if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 26:
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
+            channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type, 0)
+            return (
+                f"IMAGE_INFO format=PNG width={width} height={height} "
+                f"bit_depth={bit_depth} channels={channels} size_bytes={size_bytes}"
+            )
+        if data.startswith(b"BM") and len(data) >= 30:
+            width, height = struct.unpack("<ii", data[18:26])
+            bpp = struct.unpack("<H", data[28:30])[0]
+            return f"IMAGE_INFO format=BMP width={abs(width)} height={abs(height)} bpp={bpp} size_bytes={size_bytes}"
+        if data.startswith(b"\xff\xd8") and len(data) >= 4:
+            idx = 2
+            while idx + 4 < len(data):
+                if data[idx] != 0xFF:
+                    break
+                marker = data[idx + 1]
+                if marker in (0xC0, 0xC1, 0xC2) and idx + 9 < len(data):
+                    precision, height, width, channels = struct.unpack(">BHHB", data[idx + 4 : idx + 10])
+                    return (
+                        f"IMAGE_INFO format=JPEG width={width} height={height} "
+                        f"bit_depth={precision} channels={channels} size_bytes={size_bytes}"
+                    )
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    idx += 2
+                else:
+                    seg_len = struct.unpack(">H", data[idx + 2 : idx + 4])[0]
+                    if seg_len < 2:
+                        break
+                    idx += 2 + seg_len
+            return f"ERROR: Unsupported or corrupted image format ({target.name})"
+        return f"ERROR: Unsupported or corrupted image format ({target.name})"
+
+    @staticmethod
+    def _write_procedural_png(target: Path, prompt: str, width: int = 128, height: int = 128) -> int:
+        seed = int.from_bytes(hashlib.sha256(prompt.encode("utf-8")).digest()[:4], "little")
+        r0, g0, b0 = (seed & 0xFF), ((seed >> 8) & 0xFF), ((seed >> 16) & 0xFF)
+        xs = np.linspace(0, 255, width, dtype=np.uint8)[None, :]
+        ys = np.linspace(0, 255, height, dtype=np.uint8)[:, None]
+        r = ((xs.astype(np.int32) + r0) % 256).astype(np.uint8)
+        g = ((ys.astype(np.int32) + g0) % 256).astype(np.uint8)
+        b = (((xs.astype(np.int32) ^ ys.astype(np.int32)) + b0) % 256).astype(np.uint8)
+        rgb = np.stack([np.broadcast_to(r, (height, width)), np.broadcast_to(g, (height, width)), b], axis=-1)
+        raw_rows = b"".join(b"\x00" + rgb[y].tobytes() for y in range(height))
+        compressed = zlib.compress(raw_rows, level=6)
+
+        def _chunk(tag: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(png_bytes)
+        return len(png_bytes)
+
+    @staticmethod
+    def _inspect_wav_file(target: Path) -> str:
+        if target.stat().st_size < 44:
+            return f"ERROR: Unsupported or corrupted WAV file ({target.name})"
+        try:
+            with wave.open(str(target), "rb") as wf:
+                ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                sr = wf.getframerate()
+                nf = wf.getnframes()
+                raw = wf.readframes(min(nf, sr * 10))
+        except (EOFError, wave.Error) as exc:
+            return f"ERROR: Unsupported or corrupted WAV file ({target.name}): {exc}"
+        dur = (nf / float(sr)) if sr > 0 else 0.0
+        if sw == 2 and raw:
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            rms = float(np.sqrt(np.mean(samples ** 2)))
+            peak = float(np.max(np.abs(samples)))
+            return (
+                f"AUDIO_INFO format=WAV channels={ch} sample_rate={sr} "
+                f"duration_sec={dur:.2f} rms={rms:.4f} peak={peak:.4f}"
+            )
+        return f"AUDIO_INFO format=WAV channels={ch} sample_rate={sr} sample_width={sw} duration_sec={dur:.2f}"
+
+    @staticmethod
+    def _write_procedural_wav(target: Path, text: str, sample_rate: int = 16000) -> Tuple[int, float]:
+        dur = max(0.3, min(3.0, 0.12 * max(1, len(text.split()))))
+        n = int(sample_rate * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+        base_hz = 220.0 + (sum(ord(c) for c in text) % 240)
+        sig = 0.25 * np.sin(2.0 * math.pi * base_hz * t)
+        pcm = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(target), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm.tobytes())
+        return target.stat().st_size, dur
+
+    def _execute_tool_call(self, raw_call: str, user_confirmed: bool = False) -> Tuple[str, str]:
         """
         Executes a brain-emitted `<|tool_call|>` action inside a strict sandbox.
+        Python never selects tools; the Brain chooses and emits `<|tool_call|>tool: arg`.
         Supported actions:
           - `calc: <expression>`
           - `memory_search: <query>`
+          - `file_open: <path>`
+          - `file_read: <path>` or `file_read: <path> | <start>-<end>`
+          - `file_write: <path> | <content>` (requires Tier 0 confirmation)
+          - `cmd: <command>` (requires Tier 0 confirmation)
+          - `powershell: <command>` (requires Tier 0 confirmation)
+          - `browser_search: <query>`
         Returns (tool_name, tool_result_text).
         """
         call = raw_call.strip()
@@ -325,6 +457,201 @@ class AutonomousDeliberationEngine:
                 return "memory_search", "ERROR: Memory read denied by governor"
             ctx = self.retriever.build_context_narrative(arg, top_k=3)
             return "memory_search", ctx if ctx else "NO_MATCHING_MEMORY"
+
+        if tool_name == "file_open":
+            perm = self.governor.check_action_permission("file_read", {"tool": "file_open", "path": arg})
+            if not perm.get("allowed", False):
+                return "file_open", f"ERROR: {perm.get('reason', 'File open denied by governor')}"
+            try:
+                target = self._resolve_workspace_path(arg)
+                if not target.exists():
+                    return "file_open", f"ERROR: File not found: {arg}"
+                if target.is_dir():
+                    entries = sorted(p.name for p in target.iterdir())[:50]
+                    return "file_open", f"DIR_OPEN path={arg} entries={json.dumps(entries)}"
+                size_bytes = target.stat().st_size
+                with open(target, "r", encoding="utf-8", errors="replace") as f:
+                    line_count = sum(1 for _ in f)
+                return "file_open", f"FILE_OPEN path={arg} exists=True size_bytes={size_bytes} lines={line_count}"
+            except Exception as exc:
+                return "file_open", f"ERROR: {exc}"
+
+        if tool_name == "file_read":
+            perm = self.governor.check_action_permission("file_read", {"tool": "file_read", "path": arg})
+            if not perm.get("allowed", False):
+                return "file_read", f"ERROR: {perm.get('reason', 'File read denied by governor')}"
+            try:
+                line_range = None
+                path_part = arg
+                if "|" in arg:
+                    path_part, range_part = arg.split("|", 1)
+                    range_part = range_part.strip()
+                    if "-" in range_part:
+                        s_str, e_str = range_part.split("-", 1)
+                        line_range = (max(1, int(s_str.strip())), max(1, int(e_str.strip())))
+                target = self._resolve_workspace_path(path_part)
+                if not target.is_file():
+                    return "file_read", f"ERROR: File not found: {path_part.strip()}"
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line_range is not None:
+                    start_l, end_l = line_range
+                    lines = lines[start_l - 1 : min(end_l, start_l + 199)]
+                else:
+                    lines = lines[:200]
+                content = "\n".join(lines)
+                if len(content) > 6000:
+                    content = content[:6000] + "\n...[truncated]"
+                return "file_read", content if content else "(empty file)"
+            except Exception as exc:
+                return "file_read", f"ERROR: {exc}"
+
+        if tool_name == "file_write":
+            perm = self.governor.check_action_permission(
+                "file_write",
+                {"tool": "file_write", "user_confirmed": user_confirmed is True},
+            )
+            if not perm.get("allowed", False):
+                return "file_write", f"ERROR: {perm.get('reason', 'File write denied by governor')}"
+            try:
+                if arg.startswith("{"):
+                    payload = json.loads(arg)
+                    path_part = str(payload["path"])
+                    body = str(payload["content"])
+                elif "|" in arg:
+                    path_part, body = arg.split("|", 1)
+                    body = body.lstrip("\n") if body.startswith("\n") else body.lstrip(" ")
+                else:
+                    return "file_write", "ERROR: Expected 'file_write: <path> | <content>'"
+                target = self._resolve_workspace_path(path_part)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+                return "file_write", f"FILE_WRITTEN path={target.relative_to(self.tool_workspace_root)} bytes={len(body.encode('utf-8'))}"
+            except Exception as exc:
+                return "file_write", f"ERROR: {exc}"
+
+        if tool_name in ("cmd", "powershell"):
+            action_key = "cmd_exec" if tool_name == "cmd" else "powershell_exec"
+            perm = self.governor.check_action_permission(
+                action_key,
+                {"tool": tool_name, "user_confirmed": user_confirmed is True},
+            )
+            if not perm.get("allowed", False):
+                return tool_name, f"ERROR: {perm.get('reason', 'Shell execution denied by governor')}"
+            if not arg:
+                return tool_name, "ERROR: Empty command"
+            try:
+                if tool_name == "cmd":
+                    shell_cmd = ["cmd.exe", "/c", arg] if os.name == "nt" else ["sh", "-c", arg]
+                else:
+                    shell_cmd = (
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", arg]
+                        if os.name == "nt"
+                        else ["pwsh", "-NoProfile", "-NonInteractive", "-Command", arg]
+                    )
+                proc = subprocess.run(
+                    shell_cmd,
+                    cwd=str(self.tool_workspace_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                if len(combined) > 4000:
+                    combined = combined[:4000] + "\n...[truncated]"
+                return tool_name, f"EXIT={proc.returncode}\n{combined}".strip()
+            except Exception as exc:
+                return tool_name, f"ERROR: {exc}"
+
+        if tool_name == "browser_search":
+            perm = self.governor.check_action_permission(
+                "web_search",
+                {"tool": "browser_search", "query": arg, "user_confirmed": user_confirmed is True},
+            )
+            if not perm.get("allowed", False):
+                return "browser_search", f"ERROR: {perm.get('reason', 'Browser search denied by governor')}"
+            if not arg:
+                return "browser_search", "ERROR: Empty search query"
+            try:
+                import requests
+
+                resp = requests.get(
+                    "https://api.duckduckgo.com/",
+                    params={"q": arg, "format": "json", "no_html": 1, "skip_disambig": 1},
+                    timeout=8,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                snippets: List[str] = []
+                if data.get("AbstractText"):
+                    snippets.append(f"{data.get('Heading', arg)}: {data['AbstractText']} ({data.get('AbstractURL', '')})")
+                for topic in data.get("RelatedTopics", [])[:4]:
+                    if isinstance(topic, dict) and topic.get("Text"):
+                        snippets.append(topic["Text"])
+                return "browser_search", "\n".join(snippets) if snippets else f"NO_RESULTS query={arg}"
+            except Exception as exc:
+                return "browser_search", f"ERROR: Browser search unavailable: {exc}"
+
+        if tool_name == "image_analyze":
+            perm = self.governor.check_action_permission("file_read", {"tool": "image_analyze", "path": arg})
+            if not perm.get("allowed", False):
+                return "image_analyze", f"ERROR: {perm.get('reason', 'Image analyze denied by governor')}"
+            try:
+                target = self._resolve_workspace_path(arg)
+                if not target.is_file():
+                    return "image_analyze", f"ERROR: Image not found: {arg}"
+                return "image_analyze", self._inspect_image_file(target)
+            except Exception as exc:
+                return "image_analyze", f"ERROR: {exc}"
+
+        if tool_name == "image_generate":
+            perm = self.governor.check_action_permission(
+                "file_write",
+                {"tool": "image_generate", "user_confirmed": user_confirmed is True},
+            )
+            if not perm.get("allowed", False):
+                return "image_generate", f"ERROR: {perm.get('reason', 'Image generation denied by governor')}"
+            try:
+                if "|" not in arg:
+                    return "image_generate", "ERROR: Expected 'image_generate: <path> | <prompt>'"
+                path_part, prompt_part = arg.split("|", 1)
+                if not prompt_part.strip():
+                    return "image_generate", "ERROR: Empty image prompt"
+                target = self._resolve_workspace_path(path_part)
+                n_bytes = self._write_procedural_png(target, prompt_part.strip())
+                return "image_generate", f"IMAGE_GENERATED path={target.relative_to(self.tool_workspace_root)} width=128 height=128 bytes={n_bytes}"
+            except Exception as exc:
+                return "image_generate", f"ERROR: {exc}"
+
+        if tool_name == "audio_analyze":
+            perm = self.governor.check_action_permission("file_read", {"tool": "audio_analyze", "path": arg})
+            if not perm.get("allowed", False):
+                return "audio_analyze", f"ERROR: {perm.get('reason', 'Audio analyze denied by governor')}"
+            try:
+                target = self._resolve_workspace_path(arg)
+                if not target.is_file():
+                    return "audio_analyze", f"ERROR: Audio file not found: {arg}"
+                return "audio_analyze", self._inspect_wav_file(target)
+            except Exception as exc:
+                return "audio_analyze", f"ERROR: {exc}"
+
+        if tool_name == "voice_generate":
+            perm = self.governor.check_action_permission(
+                "file_write",
+                {"tool": "voice_generate", "user_confirmed": user_confirmed is True},
+            )
+            if not perm.get("allowed", False):
+                return "voice_generate", f"ERROR: {perm.get('reason', 'Voice generation denied by governor')}"
+            try:
+                if "|" not in arg:
+                    return "voice_generate", "ERROR: Expected 'voice_generate: <path> | <text>'"
+                path_part, text_part = arg.split("|", 1)
+                if not text_part.strip():
+                    return "voice_generate", "ERROR: Empty voice text"
+                target = self._resolve_workspace_path(path_part)
+                n_bytes, dur = self._write_procedural_wav(target, text_part.strip())
+                return "voice_generate", f"AUDIO_GENERATED path={target.relative_to(self.tool_workspace_root)} duration_sec={dur:.2f} bytes={n_bytes}"
+            except Exception as exc:
+                return "voice_generate", f"ERROR: {exc}"
 
         return tool_name, f"ERROR: Unknown tool '{tool_name}'"
 
@@ -421,6 +748,7 @@ class AutonomousDeliberationEngine:
         repetition_penalty: float = 1.15,
         max_action_steps: int = 4,
         auto_retrieve: bool = True,
+        allow_external_tools: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes a bounded cognitive deliberation loop where the Brain itself can emit
@@ -538,7 +866,7 @@ class AutonomousDeliberationEngine:
                             tail = tail[:s_idx]
                     raw_call = tail
 
-                tool_name, tool_output = self._execute_tool_call(raw_call)
+                tool_name, tool_output = self._execute_tool_call(raw_call, user_confirmed=allow_external_tools)
                 tool_trace.append({"tool": tool_name, "input": raw_call.strip(), "output": tool_output})
 
                 # Cut at the FIRST `<|tool_result|>` AFTER `<|tool_call|>` so hallucinated tool outputs are NEVER kept.
@@ -605,6 +933,8 @@ class AutonomousDeliberationEngine:
         if candidate_entities is not None:
             candidates = [c.strip() for c in candidate_entities if isinstance(c, str) and c.strip()]
         else:
+            if self.tokenizer is None:
+                return
             all_spans = self._extract_unicode_concept_spans(user_text)
             candidates = [c for c, _, _ in all_spans]
             salience_map = self._compute_concept_salience_map(user_text, all_spans)
@@ -659,7 +989,7 @@ class AutonomousDeliberationEngine:
                     if gov_eval["status"] == "verified":
                         existing.entity_type = "verified"
                     self.retriever.graph_store.add_entity(existing)
-                span_pos = first_pos_by_norm.get(ent_id, order_idx)
+                span_pos = first_pos_by_norm.get(candidate.lower(), order_idx)
                 stored_ids.append((ent_id, float(gov_eval["confidence"]), span_pos))
 
             # Wire structured relational triples between salient entities, preserving any bridging

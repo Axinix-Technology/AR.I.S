@@ -160,9 +160,15 @@ class ArisUDParser:
             yield from cls.parse_conllu_text(f)
 
     @classmethod
-    def stream_from_archive(cls, archive_path: Path, language: Optional[str] = None) -> Iterator[UDSentence]:
+    def stream_from_archive(
+        cls,
+        archive_path: Path,
+        language: Optional[str] = None,
+        split: Optional[str] = "train",
+    ) -> Iterator[UDSentence]:
         """
-        Streams sentences directly from a compressed ud-treebanks-v2.xx.tgz archive.
+        Streams sentences directly from a compressed ud-treebanks-v2.xx.tgz archive
+        (defaults to `split='train'` so `-dev.conllu` and `-test.conllu` are excluded).
         """
         archive_path = Path(archive_path)
         if not archive_path.exists():
@@ -171,6 +177,8 @@ class ArisUDParser:
         with tarfile.open(archive_path, "r:gz") as tar:
             for member in tar.getmembers():
                 if not member.name.endswith(".conllu"):
+                    continue
+                if split and f"-{split}.conllu" not in member.name.lower():
                     continue
                 if language and language.lower() not in member.name.lower():
                     continue
