@@ -284,18 +284,16 @@ class AutonomousDeliberationEngine:
 
         tree = ast.parse(raw, mode="eval")
         with decimal.localcontext() as ctx:
-            ctx.prec = 100
+            ctx.prec = 310
             val = _eval_node(tree)
-        if not val.is_finite():
-            raise ValueError("Non-finite arithmetic result")
-        if val.is_zero():
-            return "0"
-        if val == val.to_integral_value() and abs(val) < Decimal("1e300"):
-            with decimal.localcontext() as ctx:
-                ctx.prec = 310
+            if not val.is_finite():
+                raise ValueError("Non-finite arithmetic result")
+            if val.is_zero():
+                return "0"
+            if val == val.to_integral_value() and abs(val) < Decimal("1e300"):
                 return format(val.quantize(Decimal("1")), "f")
-        normalized = val.normalize()
-        return format(normalized, "f") if abs(val) < Decimal("1e18") and abs(val) >= Decimal("1e-6") else str(normalized)
+            normalized = val.normalize()
+            return format(normalized, "f") if abs(val) < Decimal("1e18") and abs(val) >= Decimal("1e-6") else str(normalized)
 
     def _execute_tool_call(self, raw_call: str) -> Tuple[str, str]:
         """
@@ -529,22 +527,36 @@ class AutonomousDeliberationEngine:
             step_raw = self.tokenizer.decode(step_gen_ids, skip_special_tokens=False)
             call_pos = step_raw.find("<|tool_call|>")
             res_pos = step_raw.find("<|tool_result|>", call_pos + len("<|tool_call|>")) if call_pos != -1 else -1
-            if call_pos != -1 and res_pos != -1:
-                raw_call = step_raw[call_pos + len("<|tool_call|>") : res_pos]
+            if call_pos != -1:
+                if res_pos != -1:
+                    raw_call = step_raw[call_pos + len("<|tool_call|>") : res_pos]
+                else:
+                    tail = step_raw[call_pos + len("<|tool_call|>") :]
+                    for stop_tok in ("<|tool_response|>", "<|im_end|>", "<|endoftext|>"):
+                        s_idx = tail.find(stop_tok)
+                        if s_idx != -1:
+                            tail = tail[:s_idx]
+                    raw_call = tail
+
                 tool_name, tool_output = self._execute_tool_call(raw_call)
                 tool_trace.append({"tool": tool_name, "input": raw_call.strip(), "output": tool_output})
 
-                # Cut at the FIRST `<|tool_result|>` AFTER `<|tool_call|>` so hallucinated tool outputs are NEVER kept
-                if tool_result_id is not None and tool_result_id in step_gen_ids:
-                    tool_call_id = self.tokenizer.get_optional_token_id("<|tool_call|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+                # Cut at the FIRST `<|tool_result|>` AFTER `<|tool_call|>` so hallucinated tool outputs are NEVER kept.
+                # If `<|tool_result|>` was split across subwords or omitted, rebuild the prefix cleanly up to `<|tool_result|>`.
+                tool_call_id = self.tokenizer.get_optional_token_id("<|tool_call|>") if hasattr(self.tokenizer, "get_optional_token_id") else None
+                if res_pos != -1 and tool_result_id is not None and tool_result_id in step_gen_ids:
                     start_search = step_gen_ids.index(tool_call_id) + 1 if (tool_call_id is not None and tool_call_id in step_gen_ids) else 0
                     try:
                         cut_pos = step_gen_ids.index(tool_result_id, start_search) + 1
+                        accumulated_ids.extend(step_gen_ids[:cut_pos])
                     except ValueError:
-                        cut_pos = len(step_gen_ids)
-                    accumulated_ids.extend(step_gen_ids[:cut_pos])
+                        prefix_text = step_raw[:res_pos]
+                        accumulated_ids.extend(self.tokenizer.encode(prefix_text, add_special_tokens=False, allow_special=True))
+                        accumulated_ids.extend(self.tokenizer.encode("<|tool_result|>", add_special_tokens=False, allow_special=True))
                 else:
-                    accumulated_ids.extend(step_gen_ids)
+                    prefix_text = step_raw[:res_pos] if res_pos != -1 else f"{step_raw[:call_pos]}<|tool_call|>{raw_call}"
+                    accumulated_ids.extend(self.tokenizer.encode(prefix_text, add_special_tokens=False, allow_special=True))
+                    accumulated_ids.extend(self.tokenizer.encode("<|tool_result|>", add_special_tokens=False, allow_special=True))
 
                 obs_ids = self.tokenizer.encode(str(tool_output), add_special_tokens=False, allow_special=False)
                 obs_ids.extend(self.tokenizer.encode("<|tool_response|>", add_special_tokens=False, allow_special=True))
@@ -632,11 +644,12 @@ class AutonomousDeliberationEngine:
                 existing = self.retriever.graph_store.get_entity(ent_id) or self.retriever.graph_store.find_entity_by_name(candidate)
                 if not existing:
                     emb = self.retriever.encode_text(candidate)
+                    desc_ctx = user_text if len(user_text) <= 512 else user_text[:512]
                     node = EntityNode(
                         id=ent_id,
                         name=candidate,
                         entity_type=gov_eval["status"],
-                        description=f"[{gov_eval['status'].upper()}] Observed in dialogue: {user_text[:80]}",
+                        description=f"[{gov_eval['status'].upper()}] Observed in dialogue: {desc_ctx}",
                         embedding=emb,
                         access_count=1,
                     )
@@ -664,12 +677,13 @@ class AutonomousDeliberationEngine:
                         bridge = "_".join(all_spans[k][0].strip().lower() for k in range(src_pos + 1, dst_pos) if all_spans[k][0].strip())
                         if bridge:
                             predicate = bridge
+                    rel_snippet = user_text if len(user_text) <= 512 else user_text[:512]
                     edge = RelationEdge(
                         source_id=src_id,
                         predicate=predicate,
                         target_id=dst_id,
                         weight=rel_conf,
-                        snippet=user_text[:80],
+                        snippet=rel_snippet,
                     )
                     self.retriever.graph_store.add_relation(edge)
 
