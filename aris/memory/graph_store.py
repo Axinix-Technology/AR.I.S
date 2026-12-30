@@ -33,6 +33,7 @@ class ArisGraphStore:
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._persistent = persistent_connection
+        self._session_depth = 0
         if self._persistent:
             self._conn = self._open_raw_connection()
         self._init_db()
@@ -40,6 +41,9 @@ class ArisGraphStore:
     def _open_raw_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
@@ -67,17 +71,29 @@ class ArisGraphStore:
     def session(self):
         """
         Reuses a single SQLite connection across a multi-query unit of work (zero per-call
-        open/close churn), while still releasing the Windows file lock on exit when the store
-        was not opened in persistent mode.
+        open/close churn and batched transaction commit on outermost exit), while still
+        releasing the Windows file lock on exit when not opened in persistent mode.
         """
         with self._lock:
             created_here = self._conn is None
             if created_here:
                 self._conn = self._open_raw_connection()
+            self._session_depth += 1
             try:
                 yield self._conn
+            except BaseException:
+                if self._session_depth == 1 and self._conn is not None:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+            else:
+                if self._session_depth == 1 and self._conn is not None:
+                    self._conn.commit()
             finally:
-                if created_here and not self._persistent and self._conn is not None:
+                self._session_depth -= 1
+                if created_here and not self._persistent and self._session_depth == 0 and self._conn is not None:
                     try:
                         self._conn.close()
                     finally:
@@ -123,6 +139,7 @@ class ArisGraphStore:
                 )
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_ent_name ON entities(name)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ent_name_lower ON entities(LOWER(name))")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_rel_src ON relations(source_id)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_rel_tgt ON relations(target_id)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_rel_pred ON relations(predicate)")
@@ -143,7 +160,8 @@ class ArisGraphStore:
                     embedding=COALESCE(excluded.embedding, entities.embedding),
                     access_count=entities.access_count + 1
             """, (entity.id, entity.name, entity.entity_type, entity.description, emb_json, entity.access_count, entity.created_at))
-            conn.commit()
+            if self._session_depth == 0:
+                conn.commit()
 
     def add_relation(self, relation: RelationEdge):
         """Inserts or updates a directed relation edge (deduplicates exact source/predicate/target)."""
@@ -164,7 +182,8 @@ class ArisGraphStore:
                     INSERT INTO relations (source_id, predicate, target_id, weight, snippet, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                 """, (relation.source_id, relation.predicate, relation.target_id, relation.weight, relation.snippet, relation.created_at))
-            conn.commit()
+            if self._session_depth == 0:
+                conn.commit()
 
     @staticmethod
     def _row_to_entity(row: sqlite3.Row) -> EntityNode:
